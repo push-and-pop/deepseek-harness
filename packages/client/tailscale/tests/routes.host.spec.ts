@@ -1,204 +1,180 @@
-/** Real Loader, HTTP carrier and Connection authentication; only the external Tailscale CLI is mocked. */
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { request as httpRequest, type IncomingHttpHeaders } from 'node:http'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+/** Real Loader, frontend, carrier and authentication; only external boundaries are mocked. */
 import { afterEach, expect, it, vi } from 'vitest'
-import { Context } from '@deepseek-ai/cordis'
-import Loader from '@deepseek-ai/cordis-plugin-loader'
-import Include from '@deepseek-ai/cordis-plugin-include'
-import WebServer from '@deepseek-ai/dsh-host-webserver'
-import * as Connection from '@deepseek-ai/dsh-client-connection'
-import type { CredentialProvider, CredentialRecord } from '@deepseek-ai/dsh-credentials'
-import * as Tailscale from '../src/index.ts'
-import * as Native from '../src/native.ts'
+import type { TailscaleStatus } from '../src/types.ts'
+import { TailscaleLink } from '../src/link-access.ts'
+import { boot, privateRequest, readyDriver, startPrivate } from './loader.fixture.host.ts'
 
-let context: Context | undefined
-let root: string | undefined
-
-afterEach(async () => {
-  await context?.fiber.dispose()
-  context = undefined
-  if (root !== undefined) {
-    // The path is the exact private directory this fixture acquired with mkdtemp.
-    await rm(root, { recursive: true, force: true })
-    root = undefined
-  }
-  vi.restoreAllMocks()
-})
-
-async function boot(
-  records = new Map<string, CredentialRecord>(), customDriver?: Native.TailscaleDriver,
-): Promise<{ base: string; cookie: string; serve: ReturnType<typeof vi.fn>; release: () => Promise<void> }> {
-  const serve = vi.fn<Native.TailscaleDriver['serve']>()
-  vi.spyOn(Native, 'createNativeDriver').mockReturnValue(customDriver ?? { resolve: async () => undefined, run: vi.fn(), serve })
-  root = await mkdtemp(join(tmpdir(), 'dsh-tailscale-loader-'))
-  const file = join(root, 'cordis.yml')
-  await writeFile(file, [
-    "- name: '@deepseek-ai/dsh-host-webserver'",
-    "  config: {host: '127.0.0.1', port: 0}",
-    "- name: '@deepseek-ai/dsh-client-connection'",
-    "- name: '@deepseek-ai/dsh-client-tailscale'",
-    '',
-  ].join('\n'))
-  const ctx = context = new Context()
-  ctx.baseUrl = `${pathToFileURL(root).href}/`
-  ctx.provide('credentials', {
-    async modifyRecord(key: string, mutate: (current: CredentialRecord | undefined) => Promise<CredentialRecord | undefined>) {
-      const next = await mutate(records.get(key))
-      if (next !== undefined) records.set(key, next)
-      return records.get(key)
-    },
-  } as CredentialProvider)
-  await ctx.plugin(Loader)
-  ctx.loader.builtins.include = Include
-  const modules = new Map<string, object>([
-    ['@deepseek-ai/dsh-host-webserver', WebServer],
-    ['@deepseek-ai/dsh-client-connection', Connection],
-    ['@deepseek-ai/dsh-client-tailscale', Tailscale],
-  ])
-  ctx.loader.internal = {
-    version: 'v2',
-    loadCache: new Map() as NonNullable<typeof ctx.loader.internal>['loadCache'],
-    register() { throw new Error('fixture does not register ESM hooks') },
-    getOrCreateModuleJob() { throw new Error('fixture does not create ESM jobs') },
-    resolveSync() { throw new Error('fixture does not resolve ESM modules') },
-    load() { throw new Error('fixture does not load ESM sources') },
-    async import(specifier: string) {
-      const module = modules.get(specifier)
-      if (module === undefined) throw new Error(`unexpected test import: ${specifier}`)
-      return module
-    },
-  }
-  await ctx.loader.create({ name: 'cordis:include', config: { path: pathToFileURL(file).href } })
-  await ctx.loader.await()
-  expect([...ctx.loader.entries()].filter(row => row.fiber === undefined && !row.disabled)).toEqual([])
-  ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: '/', handler: (req, res) => {
-    if (ctx.connection.authorizeIndex(req, res)) res.end('authenticated fixture')
-  } }))
-  const base = ctx.webServer.getOrigin()
-  const login = await fetch(ctx.connection.authenticatedUrl(base), { redirect: 'manual' })
-  expect(login.status).toBe(303)
-  const cookie = login.headers.get('set-cookie')?.split(';')[0]
-  if (cookie === undefined) throw new Error('fixture missing cookie')
-  const release = ctx.connection.registerTrustedOrigin('https://phone.example.ts.net:8443')
-  return { base, cookie, serve, release }
+afterEach(() => { vi.restoreAllMocks() })
+const origin = 'https://pc.example.ts.net:8443'
+async function manage(f: { base: string; cookie: string }, action: string, body: object = {}): Promise<TailscaleStatus> {
+  const response = await fetch(`${f.base}/tailscale/${action}`, {
+    method: action === 'status' ? 'GET' : 'POST', headers: { cookie: f.cookie, 'content-type': 'application/json' },
+    ...action === 'status' ? {} : { body: JSON.stringify(body) },
+  })
+  expect(response.status).toBe(200)
+  return await response.json() as TailscaleStatus
+}
+function pair(headers: { 'set-cookie'?: string[] | undefined }): string {
+  const value = headers['set-cookie']?.[0]?.split(';')[0]
+  if (value === undefined) throw new Error('fixture missing device cookie')
+  return value
+}
+async function legacyCookie(f: Awaited<ReturnType<typeof boot>>): Promise<string> {
+  const release = f.ctx.connection.registerTrustedOrigin(origin)
+  let cookie: string | undefined
+  expect(f.ctx.connection.authorizeIndex({ method: 'GET', url: f.ctx.connection.authenticatedUrl(origin), headers: { host: new URL(origin).host } }, {
+    writeHead(status, headers) { expect(status).toBe(303); cookie = headers?.['set-cookie']?.split(';')[0] }, end() {},
+  })).toBe(false)
+  await release()
+  if (cookie === undefined) throw new Error('fixture missing legacy cookie')
+  return cookie
 }
 
-it('protects local management with real browser authentication and rejects cross-site or remote authorities', async () => {
+it('protects local management with browser authentication and rejects cross-site or remote management', async () => {
   const f = await boot()
   expect((await fetch(`${f.base}/tailscale/status`)).status).toBe(401)
-  const status = await fetch(`${f.base}/tailscale/status`, { headers: { cookie: f.cookie } })
-  expect(status.status).toBe(200)
-  expect(status.headers.get('cache-control')).toBe('no-store')
-  expect(await status.json()).toEqual({ state: 'not-installed' })
+  expect(await manage(f, 'status')).toMatchObject({ state: 'not-installed', autoStart: false, devices: [] })
   expect((await fetch(`${f.base}/tailscale/status`, { headers: { cookie: f.cookie, origin: 'https://attacker.example' } })).status).toBe(403)
   expect((await fetch(`${f.base}/tailscale/status`, { headers: { cookie: f.cookie, 'x-forwarded-host': 'phone.example.ts.net' } })).status).toBe(403)
-  const remoteStatus = await new Promise<number | undefined>((resolve, reject) => {
-    const request = httpRequest(`${f.base}/tailscale/status`, { headers: { cookie: f.cookie, host: 'phone.example.ts.net:8443' } }, (response) => {
-      response.resume()
-      response.on('end', () => { resolve(response.statusCode) })
-    })
-    request.on('error', reject)
-    request.end()
-  })
-  expect(remoteStatus).toBe(403)
+  expect((await privateRequest(f.base, 'https://phone.example.ts.net:8443/tailscale/status', { cookie: f.cookie })).status).toBe(403)
   expect(f.serve).not.toHaveBeenCalled()
-  await f.release()
 })
 
-it('validates command methods and empty JSON before starting CLI, and unload removes the routes', async () => {
+it('validates command bodies and methods, and unloading removes management routes', async () => {
   const f = await boot()
   const headers = { cookie: f.cookie, 'content-type': 'application/json' }
   expect((await fetch(`${f.base}/tailscale/start`, { headers })).status).toBe(405)
   for (const body of ['{', 'null', '[]', '{"command":"funnel"}', `{"x":"${'a'.repeat(1100)}"}`]) {
     expect((await fetch(`${f.base}/tailscale/start`, { method: 'POST', headers, body })).status).toBe(400)
   }
-  const start = await fetch(`${f.base}/tailscale/start`, { method: 'POST', headers, body: '{}' })
-  expect(await start.json()).toEqual({ state: 'not-installed' })
+  expect(await manage(f, 'start')).toMatchObject({ state: 'not-installed', autoStart: true })
   expect(f.serve).not.toHaveBeenCalled()
-  const row = [...context!.loader.entries()].find(entry => entry.options.name === '@deepseek-ai/dsh-client-tailscale')
-  expect(row?.fiber).toBeDefined()
+  expect((await fetch(`${f.base}/tailscale/revoke`, { method: 'POST', headers, body: '{"id":"invalid"}' })).status).toBe(400)
+  const row = [...f.ctx.loader.entries()].find(entry => entry.options.name === '@deepseek-ai/dsh-client-tailscale')
   await row!.fiber!.dispose()
   expect((await fetch(`${f.base}/tailscale/status`, { headers })).status).toBe(404)
-  await f.release()
 })
 
-function readyDriver(): Native.TailscaleDriver {
-  let target: string | undefined
-  return {
-    resolve: async () => '/test/tailscale',
-    run: async (_exe, args) => JSON.stringify(args[0] === 'status'
-      ? { BackendState: 'Running', Self: { Online: true, DNSName: 'pc.example.ts.net.' } }
-      : target === undefined ? {} : { Foreground: { test: {
-        TCP: { '8443': { HTTPS: true } },
-        Web: { 'pc.example.ts.net:8443': { Handlers: { '/': { Proxy: target } } } },
-      } } }),
-    serve: (_exe, args) => {
-      target = args[2]
-      const finished = Promise.withResolvers<undefined>()
-      return { done: finished.promise, stop: async () => { target = undefined; finished.resolve(undefined); await finished.promise } }
-    },
-  }
-}
-
-function privateRequest(base: string, link: string, headers: Record<string, string> = {}, method = 'GET') {
-  const url = new URL(link)
-  return new Promise<{ status: number | undefined; headers: IncomingHttpHeaders }>((resolve, reject) => {
-    const req = httpRequest(`${base}${url.pathname}${url.search}`, { method, headers: { host: url.host, ...headers } }, (res) => {
-      res.resume()
-      res.on('end', () => { resolve({ status: res.statusCode, headers: res.headers }) })
-    })
-    req.on('error', reject)
-    req.end()
-  })
-}
-
-it('keeps the same login link after restart on another local port, with authentication and shutdown checks', async () => {
-  const records = new Map<string, CredentialRecord>()
-  const first = await boot(records, readyDriver())
-  const start = async (app: { base: string; cookie: string }): Promise<string> => {
-    const res = await fetch(`${app.base}/tailscale/start`, {
-      method: 'POST', headers: { cookie: app.cookie, 'content-type': 'application/json' }, body: '{}',
-    })
-    const value: unknown = await res.json()
-    expect(value).toMatchObject({ state: 'running' })
-    if (typeof value !== 'object' || value === null || !('url' in value) || typeof value.url !== 'string') {
-      throw new Error('missing fixture login URL')
-    }
-    return value.url
-  }
-  const link = await start(first)
-  expect(new URL(link).pathname).toBe('/tailscale/connect')
+it('restores authorized devices and remote access after restart, while QR refresh changes only the invitation', async () => {
+  const first = await boot(undefined, readyDriver())
+  const link = await startPrivate(first)
   const login = await privateRequest(first.base, link)
   expect(login.status).toBe(303)
   expect(login.headers.location).toBe('/')
   expect(login.headers['set-cookie']?.[0]).toContain('HttpOnly; SameSite=Strict; Secure')
-  expect(login.headers['referrer-policy']).toBe('no-referrer')
-  const processUrl = context!.connection.authenticatedUrl('https://pc.example.ts.net:8443')
-  await context!.fiber.dispose()
-  context = undefined
-  // root is the private directory acquired by this exact boot fixture.
-  if (root !== undefined) await rm(root, { recursive: true, force: true })
-  root = undefined
-  const second = await boot(records, readyDriver())
-  expect(second.base).not.toBe(first.base)
-  expect(context!.connection.authenticatedUrl('https://pc.example.ts.net:8443')).not.toBe(processUrl)
-  expect((await privateRequest(second.base, link)).status).toBe(403)
-  expect(await start(second)).toBe(link)
-  expect((await privateRequest(second.base, link)).status).toBe(303)
-  expect((await privateRequest(second.base, link, { host: 'evil.example' })).status).toBe(403)
-  expect((await privateRequest(second.base, link, { origin: 'https://evil.example' })).status).toBe(403)
-  expect((await privateRequest(second.base, link, { 'sec-fetch-site': 'cross-site' })).status).toBe(403)
-  expect((await privateRequest(second.base, `${link}x`)).status).toBe(401)
-  expect((await privateRequest(second.base, `${link}&token=duplicate`)).status).toBe(401)
-  expect((await privateRequest(second.base, link, {}, 'POST')).status).toBe(405)
-  const stopped = await fetch(`${second.base}/tailscale/stop`, {
-    method: 'POST', headers: { cookie: second.cookie, 'content-type': 'application/json' }, body: '{}',
+  const cookie = pair(login.headers)
+  const authorized = await privateRequest(first.base, `${origin}/`, { cookie })
+  expect(authorized.status).toBe(200)
+  expect(authorized.body).toContain('authenticated fixture')
+  expect(authorized.headers['set-cookie']?.[0]).toContain('Max-Age=34560000')
+  expect((await privateRequest(first.base, link)).status).toBe(401)
+  const rotated = await manage(first, 'rotate')
+  expect(rotated.url).not.toBe(link)
+  expect(rotated.devices).toHaveLength(1)
+  const launch = first.ctx.connection.authenticatedUrl(origin)
+  await first.close()
+  const second = await boot(first.records, readyDriver())
+  expect(await manage(second, 'status')).toMatchObject({ state: 'running', autoStart: true })
+  expect(second.ctx.connection.authenticatedUrl(origin)).not.toBe(launch)
+  expect((await privateRequest(second.base, `${origin}/`, { cookie })).status).toBe(200)
+  expect((await privateRequest(second.base, `${origin}/api/phone-probe`, { cookie })).status).toBe(200)
+  expect((await privateRequest(second.base, `${origin}/`)).status).toBe(401)
+  expect((await privateRequest(second.base, rotated.url!, { host: 'evil.example' })).status).toBe(403)
+  expect((await privateRequest(second.base, rotated.url!, { origin: 'https://evil.example' })).status).toBe(403)
+  expect((await privateRequest(second.base, rotated.url!, { 'sec-fetch-site': 'cross-site' })).status).toBe(403)
+  expect((await privateRequest(second.base, `${rotated.url}&token=duplicate`)).status).toBe(401)
+  expect((await privateRequest(second.base, rotated.url!, {}, 'POST')).status).toBe(405)
+})
+
+it('revokes only the selected device, aborts its live Peer, and rejects both old cookies and consumed QR codes', async () => {
+  const f = await boot(undefined, readyDriver())
+  const firstLink = await startPrivate(f)
+  const cookieA = pair((await privateRequest(f.base, firstLink)).headers)
+  const secondLink = (await manage(f, 'status')).url!
+  const cookieB = pair((await privateRequest(f.base, secondLink)).headers)
+  const admission = f.ctx.connection.admit({ headers: { host: new URL(origin).host, cookie: cookieA } })
+  if ('rejection' in admission) throw new Error('fixture device rejected')
+  const devices = (await manage(f, 'status')).devices!
+  await manage(f, 'revoke', { id: devices[0]!.id })
+  expect(admission.peer.signal.aborted).toBe(true)
+  expect((await privateRequest(f.base, `${origin}/api/phone-probe`, { cookie: cookieA })).status).toBe(401)
+  expect((await privateRequest(f.base, `${origin}/api/phone-probe`, { cookie: cookieB })).status).toBe(200)
+  expect((await privateRequest(f.base, firstLink, { cookie: cookieA })).status).toBe(401)
+  for (const action of ['status', 'start', 'stop', 'rotate', 'revoke']) {
+    expect((await privateRequest(f.base, `${origin}/tailscale/${action}`, { cookie: cookieB }, action === 'status' ? 'GET' : 'POST')).status).toBe(403)
+  }
+})
+
+it('does not automatically reopen remote access after the owner explicitly disables it', async () => {
+  const first = await boot(undefined, readyDriver())
+  await startPrivate(first)
+  expect(await manage(first, 'stop')).toMatchObject({ autoStart: false })
+  await first.close()
+  const driver = readyDriver()
+  const serve = vi.spyOn(driver, 'serve')
+  const restarted = await boot(first.records, driver)
+  expect(await manage(restarted, 'status')).toMatchObject({ state: 'ready', autoStart: false })
+  expect(serve).not.toHaveBeenCalled()
+})
+
+it('lets a newer stop win while an older enable is waiting for its durable write', async () => {
+  const driver = readyDriver()
+  const serve = vi.spyOn(driver, 'serve')
+  const f = await boot(undefined, driver)
+  const entered = Promise.withResolvers<undefined>()
+  const stopped = Promise.withResolvers<undefined>()
+  const resume = Promise.withResolvers<undefined>()
+  const modify = f.ctx.credentials.modifyRecord.bind(f.ctx.credentials)
+  vi.spyOn(f.ctx.credentials, 'modifyRecord').mockImplementationOnce(async (key, mutate) => {
+    entered.resolve(undefined)
+    await resume.promise
+    return modify(key, mutate)
   })
-  expect(stopped.status).toBe(200)
-  expect((await privateRequest(second.base, link)).status).toBe(403)
-  await first.release()
-  await second.release()
+  const save = TailscaleLink.prototype.setEnabled
+  vi.spyOn(TailscaleLink.prototype, 'setEnabled').mockImplementation(function (this: TailscaleLink, enabled) {
+    if (!enabled) stopped.resolve(undefined)
+    return save.call(this, enabled)
+  })
+  const headers = { cookie: f.cookie, 'content-type': 'application/json' }
+  const enabling = fetch(`${f.base}/tailscale/start`, { method: 'POST', headers, body: '{}' })
+  await entered.promise
+  const disabling = fetch(`${f.base}/tailscale/stop`, { method: 'POST', headers, body: '{}' })
+  await stopped.promise
+  resume.resolve(undefined)
+  await Promise.all([enabling, disabling])
+  expect(await manage(f, 'status')).toMatchObject({ state: 'ready', autoStart: false })
+  expect(serve).not.toHaveBeenCalled()
+})
+
+it('closes live access even when a storage error prevents saving disabled state', async () => {
+  const f = await boot(undefined, readyDriver())
+  const link = await startPrivate(f)
+  const cookie = pair((await privateRequest(f.base, link)).headers)
+  vi.spyOn(f.ctx.credentials, 'modifyRecord').mockRejectedValueOnce(new Error('disk unavailable'))
+  const response = await fetch(`${f.base}/tailscale/stop`, {
+    method: 'POST', headers: { cookie: f.cookie, 'content-type': 'application/json' }, body: '{}',
+  })
+  expect(response.status).toBe(409)
+  expect(await response.json()).toMatchObject({ state: 'error', code: 'link-storage-error', autoStart: true })
+  expect((await privateRequest(f.base, `${origin}/api/phone-probe`, { cookie })).status).toBe(403)
+  expect((await manage(f, 'status')).state).not.toBe('running')
+})
+
+it('upgrades a still-valid existing browser without another scan and does not revive its revoked legacy credential', async () => {
+  const f = await boot(undefined, readyDriver())
+  const legacy = await legacyCookie(f)
+  const oldLink = await startPrivate(f)
+  expect((await privateRequest(f.base, `${origin}/api/phone-probe`, { cookie: legacy })).status).toBe(401)
+  const migrated = await privateRequest(f.base, `${origin}/`, { cookie: legacy, 'user-agent': 'iPhone Safari/605' })
+  expect(migrated.status).toBe(303)
+  const cookie = pair(migrated.headers)
+  expect((await privateRequest(f.base, `${origin}/`, { cookie })).status).toBe(200)
+  // A lost first response can safely retry the same verified old credential.
+  expect(pair((await privateRequest(f.base, `${origin}/`, { cookie: legacy })).headers)).toBe(cookie)
+  expect(pair((await privateRequest(f.base, oldLink, { cookie: legacy })).headers)).toBe(cookie)
+  const device = (await manage(f, 'status')).devices![0]!
+  await manage(f, 'revoke', { id: device.id })
+  expect((await privateRequest(f.base, `${origin}/`, { cookie: legacy })).status).toBe(401)
+  expect((await privateRequest(f.base, `${origin}/`, { cookie: `${legacy}; ${cookie}` })).status).toBe(401)
+  expect((await privateRequest(f.base, oldLink, { cookie: legacy })).status).toBe(401)
 })

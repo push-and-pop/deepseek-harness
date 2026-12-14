@@ -48,7 +48,11 @@ HTTPS cookie 名称与签名 audience 包含 `https:` scheme，因此即使 host
 
 终止 TLS 的代理插件可以使用规范 HTTPS origin 调用 `ctx.connection.registerTrustedOrigin(origin)`，末尾可带 `/`。注册只信任精确 authority，选择绑定 HTTPS 的 Secure cookie，并要求附带的 Origin 等于该 HTTPS origin；认证与跨站检查仍然生效。代理必须保留浏览器侧 Host，且只提供 HTTPS。转发头不会授予信任。返回的 disposer 归属于调用 Context；重复注册彼此独立，最后一个注册释放时会立即撤销后续 index、API 和升级请求的动态信任，并等待该 origin 的浏览器和 API Peer 释放。其 socket 会关闭、流会中止；已接纳的一元调用仍由请求级取消控制。静态 `trustedHosts` 授权保持独立。根路径令牌交换与 index 读取同样执行信任策略。
 
-每个请求都代表一个 Peer：`principal` 指明调用方，`interactions` 决定能否参与转发事件，`signal` 在 scope 结束时中止。`ctx.connection.browserPeer` 由动态注册 origin 以外的认证浏览器连接共享；每个注册 origin 共享其独立的浏览器 Peer。两者的 principal 均为 owner，默认 `interactions: 'answer'`。`ctx.connection.admit(request)` 检查信任与浏览器或 API 认证，返回凭据对应的存活 Peer 或拒绝状态；`/api` 路由和 Gateway WebSocket 升级都使用该结果，处理器接收本次调用的 Peer。`ctx.connection.createPeer({ principal, interactions? })` 创建独立进程内 Peer，由读取该服务的 Context 或其自身的 `dispose()` 释放；省略 interactions 时默认 `answer`。导出的 `Peer` 类接受相同参数。`fetch(request, peer)` 和 HTTP bridge 必须显式接收 Peer；对非 owner Peer，exact route 返回 403。其他 principal 的方法级访问归 [`dsh-api-remote-access`](../../api/remote-access/README.zh.md)。
+来源可使用 `registerTrustedOrigin(origin, { authenticate, restore })` 拥有自己的浏览器凭据。认证器参与 index、HTTP RPC 与 WebSocket 准入，返回存活的 Peer，并可附带续签 cookie。拒绝时不会回退到全局浏览器或 API cookie，受管来源也不能使用 `/connect`。同一来源不能混用不同的认证所有者。最后一个来源注册释放时会清理返回的 Peer；凭据所有者也可提前释放某台设备的 Peer，以关闭其连接。
+
+`restoreBrowser` 先验证既有普通浏览器凭据，再调用来源可选的异步迁移。迁移必须在返回替换 cookie 前完成持久化，并记录已撤销的旧凭据，防止重放后重新登记。Index 所有者等待迁移后才读取 HTML；迁移成功后重定向到不带凭据的 index，迁移期间来源被撤销则拒绝响应。普通浏览器认证及其过期策略保持不变。
+
+每个请求都代表一个 Peer：`principal` 指明调用方，`interactions` 决定能否参与转发事件，`signal` 在 scope 结束时中止。`ctx.connection.browserPeer` 由动态注册 origin 以外的认证浏览器连接共享；每个使用默认认证的注册 origin 共享其独立的浏览器 Peer。两者的 principal 均为 owner，默认 `interactions: 'answer'`。`ctx.connection.admit(request)` 检查信任与浏览器或 API 认证，返回凭据对应的存活 Peer 或拒绝状态；`/api` 路由和 Gateway WebSocket 升级都使用该结果，处理器接收本次调用的 Peer。`ctx.connection.createPeer({ principal, interactions? })` 创建独立进程内 Peer，由读取该服务的 Context 或其自身的 `dispose()` 释放；省略 interactions 时默认 `answer`。导出的 `Peer` 类接受相同参数。`fetch(request, peer)` 和 HTTP bridge 必须显式接收 Peer；对非 owner Peer，exact route 返回 403。其他 principal 的方法级访问归 [`dsh-api-remote-access`](../../api/remote-access/README.zh.md)。
 
 仅供 API 使用的 `GET /connect?token=...&interactions=answer|none` 立即创建 principal 为 owner 的 Peer，返回 302、Mux 目标地址与签名 API Cookie。API 连接默认 `none`，非法或重复声明返回 400。HTTP 可先于 WebSocket 建立。一条 API socket 负责清理：重复关联返回 409，关闭时移除其 Peer，之后使用该 Cookie 的 HTTP 被拒绝。已受理 unary 调用保留请求级取消，但 Peer 释放后 `invocation.peer.ctx` 不再接受新的 effect 注册。API 调用方将 Cookie 与浏览器存储分开；两者使用相同的 authority 专属 Cookie 名称。
 
@@ -82,7 +86,7 @@ HTTPS cookie 名称与签名 audience 包含 `https:` scheme，因此即使 host
 - **缓冲型 `/api` 路由会把每个请求体保留在内存里**：`maxRequestBodyBytes`（默认 300 MiB，按默认 200 MiB 图片总量上限经 base64 膨胀加信封余量得出）限制普通图片与 RPC 信封。显式启用的流式路由接收带背压的分块并绕过总量上限；路由实现负责持久化、取消与存储配额。
 - **明文 HTTP 监听器会在传输中暴露 bearer cookie**：此类部署无法给浏览器 cookie 加 `Secure`；若把同一 authority 暴露到网络上，会话 cookie 可能泄露；在 Web 载体（[`dsh-host-webserver`](../../host/webserver/README.zh.md)）上配置 TLS 即可让 cookie 带上 `Secure` 并只经 TLS 发送。
 - **未使用的 API Peer 可以保留到 Host 退出**：调用方从未建立 WebSocket 时，其轻量记录不受建联期限或空闲回收约束。Cookie 过期仍拒绝新请求。其生命周期 socket 关闭或 Host 重启后，API 调用方必须通过 `/connect` 重新接入。
-- **没有 logout 操作**：清除浏览器 cookie 会结束单个浏览器会话；删除 owner 凭据记录并重启 `dsh` 会撤销全部会话。
+- **默认浏览器认证没有 logout 操作**：清除其 cookie 会结束单个浏览器会话；删除全局签名记录并重启 `dsh` 会撤销普通浏览器和 API 凭据。来源自有凭据由对应代理插件单独撤销，例如 Tailscale 的设备管理。
 
 
 <a id="dev-note"></a>

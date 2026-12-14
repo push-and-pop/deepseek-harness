@@ -1,5 +1,5 @@
 /** Remote-access settings use injected snapshots and actions, never a transport or context. */
-import { useMemo } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { makeLinkQr } from './qr-code.ts'
 import { Button, StateDot, Toast } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
@@ -14,6 +14,8 @@ export interface RemoteAccessInjected {
   start(): Promise<void>
   stop(): Promise<void>
   copy(): Promise<void>
+  rotate(): Promise<void>
+  revoke(id: string): Promise<void>
 }
 
 /** Complete props are derived from the settings owner, locale, and injection. */
@@ -23,10 +25,17 @@ export type RemoteAccessProps = PropsRuntime<'settings.section'> & PropsLocale<'
  * @param props Framework-bound status and callbacks.
  * @returns The mobile-friendly settings section.
  */
-export function RemoteAccessSection({ t, useTailscale, refresh, start, stop, copy }: RemoteAccessProps) {
+export function RemoteAccessSection({ t, useTailscale, refresh, start, stop, copy, rotate, revoke }: RemoteAccessProps) {
   const { status, pending, failure, localOnly } = useTailscale(value => value)
   const busy = pending !== undefined
   const running = status?.state === 'running'
+  const enabled = running || status?.autoStart === true
+  const [removing, setRemoving] = useState<string | undefined>()
+  useEffect(() => {
+    if (localOnly) return
+    const timer = globalThis.setInterval(() => { void refresh() }, 5000)
+    return () => { globalThis.clearInterval(timer) }
+  }, [localOnly, refresh])
   const qrLink = running && !localOnly && failure === undefined && (pending === undefined || pending === 'copy')
     ? status.url : undefined
   const qr = useMemo(() => qrLink === undefined ? undefined : makeLinkQr(qrLink), [qrLink])
@@ -61,10 +70,12 @@ export function RemoteAccessSection({ t, useTailscale, refresh, start, stop, cop
           </div>
           <div className={css.actions}>
             <Button variant="outline" disabled={busy} onClick={() => { void refresh() }}>{t('refresh')}</Button>
-            <Button variant={running ? 'outline' : 'primary'} disabled={busy || (!running && (failure !== undefined || status?.state !== 'ready'))}
-              onClick={() => { void (running ? stop() : start()) }}>{t(running ? 'stop' : 'start')}</Button>
+            <Button variant={enabled ? 'outline' : 'primary'} disabled={busy || (!enabled && (failure !== undefined || status?.state !== 'ready'))}
+              onClick={() => { void (enabled ? stop() : start()) }}>{t(enabled ? 'stop' : 'start')}</Button>
             {running && <Button variant="outline" disabled={busy || failure !== undefined || status.url === undefined}
               onClick={() => { void copy() }}>{t('copy')}</Button>}
+            {running && <Button variant="outline" disabled={busy || failure !== undefined}
+              onClick={() => { void rotate() }}>{t('qr.refresh')}</Button>}
           </div>
           {qrLink !== undefined && <div className={css.qrBlock}>
             <h4 className={css.heading}>{t('qr.title')}</h4>
@@ -79,6 +90,23 @@ export function RemoteAccessSection({ t, useTailscale, refresh, start, stop, cop
           </div>}
         </>}
       </div>
+      {!localOnly && <div className={css.card}>
+        <h3 className={css.heading}>{t('devices.title')}</h3>
+        <p className={css.secondary}>{t('devices.hint')}</p>
+        {(status?.devices?.length ?? 0) === 0 ? <p className={css.secondary}>{t('devices.empty')}</p> : <ul className={css.devices}>
+          {status?.devices?.map(device => <li key={device.id} className={css.deviceRow}>
+            <div><strong>{device.name}</strong>
+              <p className={css.secondary}>{new Date(device.createdAt).toLocaleString()} · {device.id.slice(0, 8)}</p>
+            </div>
+            {removing === device.id ? <div className={css.actions} role="group" aria-label={t('devices.confirm', { name: device.name })}>
+              <span>{t('devices.confirm', { name: device.name })}</span>
+              <Button variant="outline" disabled={busy} onClick={() => { void revoke(device.id) }}>{t('devices.confirmButton')}</Button>
+              <Button variant="outline" disabled={busy} onClick={() => { setRemoving(undefined) }}>{t('devices.cancel')}</Button>
+            </div> : <Button variant="outline" disabled={busy} aria-label={t('devices.removeLabel', { name: device.name })}
+              onClick={() => { setRemoving(device.id) }}>{t('devices.remove')}</Button>}
+          </li>)}
+        </ul>}
+      </div>}
       <p className={css.secondary}>{t('lifetime')}</p>
       <p className={css.secondary}>{t('security')}</p>
     </section>

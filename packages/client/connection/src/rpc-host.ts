@@ -30,6 +30,7 @@ import type {
   ConnectionRequestRejection,
   ConnectionTrustRequest,
   HostConnectionHandle,
+  TrustedOriginOptions,
   HostConnectionRpc,
 } from './rpc.ts'
 
@@ -47,6 +48,9 @@ interface TrustedOrigin {
   readonly url: URL
   readonly registrations: Set<symbol>
   readonly browserPeer: Peer
+  readonly authenticate: TrustedOriginOptions['authenticate']
+  readonly restore: TrustedOriginOptions['restore']
+  readonly authenticatedPeers: Set<PeerScope>
 }
 
 interface ConnectionRpcInterceptor {
@@ -91,8 +95,12 @@ export class HostConnectionService extends Service implements HostConnectionHand
       || [...this.trustedOrigins.values()].some(registration => isRemoteAuthority(registration.url.host))
   }
 
-  /** Register one exact HTTPS proxy origin in the calling Context. */
-  registerTrustedOrigin(origin: string): () => Promise<void> {
+  /** Register one exact HTTPS proxy origin in the calling Context.
+   * @param origin Canonical trusted HTTPS origin.
+   * @param options Optional browser credential owner and verified legacy migration.
+   * @returns Scoped disposer revoking admission and disposing origin Peers.
+   */
+  registerTrustedOrigin(origin: string, options?: TrustedOriginOptions): () => Promise<void> {
     const url = new URL(origin)
     if (url.protocol !== 'https:' || (origin !== url.origin && origin !== `${url.origin}/`)
       || url.hostname.includes('*')) {
@@ -102,10 +110,17 @@ export class HostConnectionService extends Service implements HostConnectionHand
     const token = Symbol(key)
     return this.ctx.effect(() => {
       if (this.disposed) throw new Error('connection: cannot register a trusted origin after disposal')
-      const registration = this.trustedOrigins.get(key) ?? {
+      const existing = this.trustedOrigins.get(key)
+      if (existing !== undefined && (existing.authenticate !== options?.authenticate || existing.restore !== options?.restore)) {
+        throw new Error('connection: a trusted origin cannot mix different browser authentication owners')
+      }
+      const registration = existing ?? {
         url,
         registrations: new Set<symbol>(),
         browserPeer: new Peer(this.owner, { principal: { kind: 'owner' } }),
+        authenticate: options?.authenticate,
+        restore: options?.restore,
+        authenticatedPeers: new Set<PeerScope>(),
       }
       registration.registrations.add(token)
       this.trustedOrigins.set(key, registration)
@@ -113,7 +128,7 @@ export class HostConnectionService extends Service implements HostConnectionHand
         registration.registrations.delete(token)
         if (registration.registrations.size !== 0) return
         this.trustedOrigins.delete(key)
-        const peers: PeerScope[] = [registration.browserPeer]
+        const peers: PeerScope[] = [registration.browserPeer, ...registration.authenticatedPeers]
         for (const [id, record] of this.peers) {
           if (record.origin !== key) continue
           this.peers.delete(id)
@@ -141,7 +156,7 @@ export class HostConnectionService extends Service implements HostConnectionHand
     ctx.effect(() => async () => {
       this.disposed = true
       const peers = [this.browserPeer, ...Array.from(this.peers.values(), record => record.peer),
-        ...Array.from(this.trustedOrigins.values(), registration => registration.browserPeer)]
+        ...Array.from(this.trustedOrigins.values()).flatMap(registration => [registration.browserPeer, ...registration.authenticatedPeers])]
       this.peers.clear()
       this.trustedOrigins.clear()
       await Promise.all(peers.map(peer => peer.dispose()))
@@ -176,6 +191,11 @@ export class HostConnectionService extends Service implements HostConnectionHand
   admit(request: ConnectionTrustRequest): PeerAdmission {
     if (!this.isTrusted(request)) return { rejection: 403 }
     if (this.disposed) return { rejection: 401 }
+    const registration = this.registeredOrigin(request)
+    if (registration?.authenticate !== undefined) {
+      const accepted = this.authenticateRegistered(request, registration)
+      return accepted === undefined ? { rejection: 401 } : { peer: accepted.peer }
+    }
     const secure = this.isSecure(request)
     if (this.browserAuth.isAuthenticated(request, secure)) {
       const registration = this.registeredOrigin(request)
@@ -209,6 +229,16 @@ export class HostConnectionService extends Service implements HostConnectionHand
         return released
       },
     }
+  }
+
+  private authenticateRegistered(request: ConnectionTrustRequest, registration: TrustedOrigin) {
+    const accepted = registration.authenticate?.(request)
+    if (accepted === undefined || accepted.peer.signal.aborted) return undefined
+    if (!registration.authenticatedPeers.has(accepted.peer)) {
+      registration.authenticatedPeers.add(accepted.peer)
+      accepted.peer.signal.addEventListener('abort', () => { registration.authenticatedPeers.delete(accepted.peer) }, { once: true })
+    }
+    return accepted
   }
 
   private registeredOrigin(request: ConnectionTrustRequest): TrustedOrigin | undefined {
@@ -251,7 +281,7 @@ export class HostConnectionService extends Service implements HostConnectionHand
    * @param response - response owned to completion.
    */
   authorizeConnect(request: ConnectionIndexRequest, response: ConnectionIndexResponse): void {
-    if (!this.isTrusted(request) || this.disposed) {
+    if (!this.isTrusted(request) || this.disposed || this.registeredOrigin(request)?.authenticate !== undefined) {
       response.writeHead(this.disposed ? 401 : 403)
       response.end(this.disposed ? 'unauthorized' : 'forbidden')
       return
@@ -260,12 +290,45 @@ export class HostConnectionService extends Service implements HostConnectionHand
       this.isSecure(request), interactions => this.publishPeer(interactions, this.registeredOrigin(request)?.url.origin))
   }
 
+  /** Migrate an already verified old browser cookie before exposing any origin-owned authority.
+   * @param request Index request carrying the old browser credential.
+   * @returns Redirect with the committed replacement cookie, refusal, or no migration.
+   */
+  async restoreBrowser(request: ConnectionIndexRequest): Promise<Response | undefined> {
+    if (this.disposed || request.method !== 'GET' || !this.isTrusted(request)) return undefined
+    const registration = this.registeredOrigin(request)
+    if (registration?.authenticate === undefined || registration.restore === undefined
+      || this.authenticateRegistered(request, registration) !== undefined) return undefined
+    const legacy = this.browserAuth.browserCredential(request, this.isSecure(request))
+    if (legacy === undefined) return undefined
+    let cookie: string | undefined
+    try { cookie = await registration.restore(request, legacy) }
+    catch (_error) { return new Response(null, { status: 503, headers: { 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' } }) }
+    if (this.disposed || this.registeredOrigin(request) !== registration) return new Response(null, { status: 403,
+      headers: { 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' } })
+    if (cookie === undefined) return undefined
+    return new Response(null, { status: 303, headers: {
+      location: './', 'set-cookie': cookie, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer',
+    } })
+  }
+
   /** Authenticate an index request with the same trust policy as API admission. */
   authorizeIndex(request: ConnectionIndexRequest, response: ConnectionIndexResponse): boolean {
     if (!this.isTrusted(request) || this.disposed) {
       response.writeHead(this.disposed ? 401 : 403, { 'cache-control': 'no-store' })
       response.end(this.disposed ? 'unauthorized' : 'forbidden')
       return false
+    }
+    const registration = this.registeredOrigin(request)
+    if (registration?.authenticate !== undefined) {
+      const accepted = this.authenticateRegistered(request, registration)
+      if (accepted === undefined) {
+        response.writeHead(401, { 'cache-control': 'no-store', 'content-type': 'text/plain; charset=utf-8' })
+        response.end('dsh device authorization required; scan a new QR code on this PC.\n')
+        return false
+      }
+      if (accepted.cookie !== undefined) response.writeHead(200, { 'set-cookie': accepted.cookie, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' })
+      return true
     }
     return this.browserAuth.authorizeIndex(request, response, this.isSecure(request))
   }

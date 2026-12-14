@@ -1,0 +1,16 @@
+# Bilingual-pair consistency record for guide.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/upgrade-guide/v0.2.2-alpha.2/tailscale-device-authorization/guide.md
+/:
+  en: b458e7107e4ec247
+  zh: ed53b3886e7e8f38
+/tailscale-device-authorization-and-remembered-connections:
+  en: 2e415b4f669f4198
+  zh: cfce6b10cac229e1
+/tailscale-device-authorization-and-remembered-connections/change:
+  en: ab4c237e0af9b4e7
+  zh: 936477bd6965f47a
+/tailscale-device-authorization-and-remembered-connections/migration:
+  en: 4c69247091223fed
+  zh: be8669f3ecefd2cd

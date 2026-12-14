@@ -89,6 +89,23 @@
   }
 }
 
+.devices {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.deviceRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 0;
+  border-block-start: 0.5px solid var(--dsw-alias-settings-card-stroke);
+  overflow-wrap: anywhere;
+}
+
 .qrBlock {
   display: flex;
   flex-direction: column;

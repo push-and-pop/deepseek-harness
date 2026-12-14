@@ -10,7 +10,7 @@
  * index render (structured injection rows, then raw taps). Non-index assets
  * stay public; every file other than the index carries a weak ETag with
  * `cache-control: no-cache` and answers a matching `If-None-Match` with 304,
- * while the index carries no cache headers. The dist location is workspace
+ * while index cache and credential-renewal headers belong to Connection. The dist location is workspace
  * knowledge of the composing application, so `distIndex` is typically
  * supplied through a `!!js` expression, never hardcoded by a deployment.
  * @module @deepseek-ai/dsh-host-frontend-static
@@ -92,7 +92,7 @@ function bytesBody(bytes: Uint8Array): ReadableStream<Uint8Array> {
  */
 async function serveStatic(
   request: Request, distRoot: string, distIndex: string,
-  authorizeIndex: () => Response | undefined,
+  authorizeIndex: () => Response | undefined | Promise<Response | undefined>,
   renderIndex: (html: string) => string | Response,
 ): Promise<Response> {
   const target = resolve(normalize(join(distRoot, decodeURIComponent(new URL(request.url).pathname))))
@@ -104,7 +104,7 @@ async function serveStatic(
   let headers: Record<string, string>
   try {
     if (target === distRoot || target === distIndex) {
-      const refusal = authorizeIndex()
+      const refusal = await authorizeIndex()
       if (refusal !== undefined) return refusal
       const rendered = renderIndex(await readFile(distIndex, 'utf8'))
       if (rendered instanceof Response) return rendered
@@ -138,7 +138,9 @@ export function apply(ctx: Context, config: Config): void {
   // Connection's browser authentication writes the token exchange's 303 or
   // the 401 through a writeHead/end response; capture it as a Fetch response.
   // The answer stays a 401 unless Connection writes another one.
-  const authorizeIndex = (request: Request): Response | undefined => {
+  const authorizeIndex = async (request: Request, admittedHeaders: Headers): Promise<Response | undefined> => {
+    const restored = await ctx.connection.restoreBrowser?.(request)
+    if (restored !== undefined) return restored
     let status = 401
     let headers = new Headers()
     let body: string | undefined
@@ -149,24 +151,31 @@ export function apply(ctx: Context, config: Config): void {
       },
       end(text) { body = text },
     })
-    return admitted ? undefined : new Response(body, { status, headers })
+    if (!admitted) return new Response(body, { status, headers })
+    headers.forEach((value, key) => { admittedHeaders.set(key, value) })
+    return undefined
   }
   ctx.effect(() => ctx.webServer.registerFallback({
-    resource: (request, peer) => serveStatic(
-      request,
-      distRoot,
-      distIndex,
-      // A read with a Peer was admitted by its caller; an HTTP request carries
-      // none and passes Connection's browser authentication instead.
-      () => peer === undefined ? authorizeIndex(request) : undefined,
-      // Recheck after the asynchronous read: a proxy origin can be revoked
-      // meanwhile, and its bootstrap must use the same Peer as its API calls.
-      (html) => {
-        const admission = peer === undefined ? ctx.connection.admit(request) : { peer }
-        if ('rejection' in admission) return new Response(null, { status: admission.rejection, headers: { 'cache-control': 'no-store' } })
-        return ctx.webServer.renderIndex(html, admission.peer)
-          .replace(/<head(?:\s[^>]*)?>/i, open => `${open}<base href="./">`)
-      },
-    ),
+    resource: async (request, peer) => {
+      const admittedHeaders = new Headers()
+      const response = await serveStatic(
+        request,
+        distRoot,
+        distIndex,
+        // A read with a Peer was admitted by its caller; an HTTP request carries
+        // none and passes Connection's browser authentication instead.
+        () => peer === undefined ? authorizeIndex(request, admittedHeaders) : undefined,
+        // Recheck after the asynchronous read: a proxy origin can be revoked
+        // meanwhile, and its bootstrap must use the same Peer as its API calls.
+        (html) => {
+          const admission = peer === undefined ? ctx.connection.admit(request) : { peer }
+          if ('rejection' in admission) return new Response(null, { status: admission.rejection, headers: { 'cache-control': 'no-store' } })
+          return ctx.webServer.renderIndex(html, admission.peer)
+            .replace(/<head(?:\s[^>]*)?>/i, open => `${open}<base href="./">`)
+        },
+      )
+      if (response.status === 200) admittedHeaders.forEach((value, key) => { response.headers.set(key, value) })
+      return response
+    },
   }), 'frontend-static: fallback seat')
 }

@@ -166,13 +166,14 @@ admitConnection(request: ConnectionTrustRequest): ConnectionAdmission
  * forwarded header establishes trust. Matching requests use HTTPS-bound Secure
  * cookies and still require authentication and a matching Origin when present.
  * @param origin - canonical HTTPS origin, optionally with a final slash; no URL credentials, path, query, fragment, or wildcard.
+ * @param options - optional origin-owned browser authentication; managed origins reject global browser/API credentials.
  * @returns calling-Context-owned disposer; overlapping registrations remain active
  * until the last is released. Last release blocks subsequent admission and awaits
  * disposal of this origin's browser and API Peers, closing their sockets and
  * aborting streams. Already-admitted unary calls retain request-level cancellation.
  * @throws Error when the URL is invalid or Connection has been disposed.
  */
-registerTrustedOrigin(origin: string): () => Promise<void>
+registerTrustedOrigin(origin: string, options?: TrustedOriginOptions): () => Promise<void>
 
 /**
  * Authenticate one frontend index request, owning a token redirect, 401, or 403.
@@ -183,6 +184,12 @@ registerTrustedOrigin(origin: string): () => Promise<void>
  * @returns true only when the frontend may serve index.html.
  */
 authorizeIndex(request: ConnectionIndexRequest, response: ConnectionIndexResponse): boolean
+
+/** Migrate a verified legacy browser credential for an origin-owned authenticator, before reading its index.
+ * @param request Trusted index request; no migration is attempted for an unverified or already accepted credential.
+ * @returns Clean redirect after durable migration, a refusal on revocation, or undefined to continue normal authorization.
+ */
+restoreBrowser?(request: ConnectionIndexRequest): Promise<Response | undefined>
 
 /**
  * Add the fresh process token to an ordinary Web application URL.

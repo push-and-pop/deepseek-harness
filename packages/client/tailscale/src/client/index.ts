@@ -38,6 +38,7 @@ export function apply(ctx: Context): void {
       inject: (): RemoteAccessInjected => ({
         hooks: { tailscale: controller.view },
         refresh: () => controller.refresh(), start: () => controller.start(), stop: () => controller.stop(), copy: () => controller.copy(),
+        rotate: () => controller.rotate(), revoke: id => controller.revoke(id),
       }),
     }, RemoteAccessSection)
   })

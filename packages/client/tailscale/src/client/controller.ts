@@ -1,10 +1,10 @@
 /** Owns authenticated management reads and transient results; sign-in URLs stay in memory. */
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
-import type { TailscaleStatus } from '../types.ts'
+import type { TailscaleStatus, TailscaleDevice } from '../types.ts'
 import type { TailscaleKey } from './locales.ts'
 
 /** Management actions are serialized, including clipboard writes. */
-type Action = 'refresh' | 'start' | 'stop' | 'copy'
+type Action = 'refresh' | 'start' | 'stop' | 'copy' | 'rotate' | 'revoke'
 
 /** Page state shared with the notification host, without browser persistence. */
 export interface TailscaleView {
@@ -40,6 +40,18 @@ export function parseStatus(value: unknown): TailscaleStatus | undefined {
   for (const key of ['dnsName', 'url', 'error', 'code'] as const) {
     if (key in value && typeof value[key] !== 'string') return undefined
   }
+  if ('autoStart' in value && typeof value.autoStart !== 'boolean') return undefined
+  let devices: TailscaleDevice[] | undefined
+  if ('devices' in value) {
+    if (!Array.isArray(value.devices) || value.devices.length > 100) return undefined
+    devices = []
+    for (const device of value.devices) {
+      if (!isRecord(device) || typeof device.id !== 'string' || !/^[a-f0-9]{32}$/u.test(device.id)
+        || typeof device.name !== 'string' || device.name.length > 120 || typeof device.createdAt !== 'number'
+        || !Number.isSafeInteger(device.createdAt) || device.createdAt < 0) return undefined
+      devices.push({ id: device.id, name: device.name, createdAt: device.createdAt })
+    }
+  }
   let url: string | undefined
   if ('url' in value && typeof value.url === 'string' && state === 'running') {
     let parsed: URL
@@ -53,6 +65,8 @@ export function parseStatus(value: unknown): TailscaleStatus | undefined {
     ...'dnsName' in value && typeof value.dnsName === 'string' ? { dnsName: value.dnsName } : {},
     ...'code' in value && typeof value.code === 'string' ? { code: value.code } : {},
     ...url === undefined ? {} : { url },
+    ...typeof value.autoStart === 'boolean' ? { autoStart: value.autoStart } : {},
+    ...devices === undefined ? {} : { devices },
   }
 }
 
@@ -79,6 +93,13 @@ export class TailscaleClient {
   start(): Promise<void> { return this.request('start') }
   /** Stop only this plugin's connection. @returns After the Host result has been published. */
   stop(): Promise<void> { return this.request('stop') }
+  /** Refresh only the pairing invitation, preserving every authorized device. @returns After the Host response. */
+  rotate(): Promise<void> { return this.request('rotate') }
+  /** Revoke a device after local confirmation.
+   * @param id Public device id.
+   * @returns After the Host response.
+   */
+  revoke(id: string): Promise<void> { return this.request('revoke', id) }
 
   /** Copy the current sign-in URL only in response to a user gesture.
    * @returns After the clipboard write settles; failure is localized by the notification host.
@@ -122,7 +143,7 @@ export class TailscaleClient {
     this.notice.set({ id: ++this.noticeId, key, success })
   }
 
-  private async request(action: Exclude<Action, 'copy'>): Promise<void> {
+  private async request(action: Exclude<Action, 'copy'>, id?: string): Promise<void> {
     const current = this.view.getSnapshot()
     if (this.disposed || current.pending || current.localOnly) return
     const operation = new AbortController()
@@ -132,7 +153,7 @@ export class TailscaleClient {
       const response = await this.browser.fetch(`tailscale/${action === 'refresh' ? 'status' : action}`, {
         method: action === 'refresh' ? 'GET' : 'POST',
         headers: { accept: 'application/json', ...action === 'refresh' ? {} : { 'content-type': 'application/json' } },
-        ...action === 'refresh' ? {} : { body: '{}' },
+        ...action === 'refresh' ? {} : { body: JSON.stringify(action === 'revoke' ? { id } : {}) },
         credentials: 'same-origin', cache: 'no-store', signal: operation.signal,
       })
       if (operation.signal.aborted) return
@@ -153,8 +174,11 @@ export class TailscaleClient {
       if (status === undefined || (!response.ok && status.state !== 'error')) throw new Error('Invalid management response')
       this.view.set({ status, pending: undefined, failure: undefined, localOnly: false })
       if (action !== 'refresh') {
-        const success = response.ok && (action === 'start' ? status.state === 'running' : status.state !== 'error' && status.state !== 'running')
-        this.report(success ? (action === 'start' ? 'toast.started' : 'toast.stopped') : errorKey(status.code), success)
+        const success = response.ok && (action === 'start' ? status.state === 'running'
+          : action === 'stop' ? status.state !== 'error' && status.state !== 'running' : status.state !== 'error')
+        const message = action === 'start' ? 'toast.started' : action === 'stop' ? 'toast.stopped'
+          : action === 'rotate' ? 'toast.rotated' : 'toast.revoked'
+        this.report(success ? message : errorKey(status.code), success)
       }
     } catch (_error) {
       if (operation.signal.aborted) return
@@ -189,6 +213,8 @@ export function errorKey(code: string | undefined): TailscaleKey {
     case 'request-invalid': return 'error.request-invalid'
     case 'upgrade-required': return 'error.upgrade-required'
     case 'internal-error': return 'error.internal-error'
+    case 'link-storage-error': return 'error.link-storage-error'
+    case 'device-limit': return 'error.device-limit'
     default: return 'error.operation'
   }
 }

@@ -838,9 +838,9 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'the Peer and idempotent release, or 409 for duplicate API ownership. The carrier releases on socket termination or failed upgrade; release removes API admission synchronously without cancelling independent HTTP calls.',
       },
       {
-        signature: 'registerTrustedOrigin(origin: string): () => Promise<void>',
+        signature: 'registerTrustedOrigin(origin: string, options?: TrustedOriginOptions): () => Promise<void>',
         description: 'Register an exact HTTPS origin served by a trusted TLS-terminating proxy. The proxy must preserve Host and serve only HTTPS for this authority; no forwarded header establishes trust. Matching requests use HTTPS-bound Secure cookies and still require authentication and a matching Origin when present.',
-        parameters: [{ name: 'origin', description: 'canonical HTTPS origin, optionally with a final slash; no URL credentials, path, query, fragment, or wildcard.' }],
+        parameters: [{ name: 'origin', description: 'canonical HTTPS origin, optionally with a final slash; no URL credentials, path, query, fragment, or wildcard.' }, { name: 'options', description: 'optional origin-owned browser authentication; managed origins reject global browser/API credentials.' }],
         returns: 'calling-Context-owned disposer; overlapping registrations remain active until the last is released. Last release blocks subsequent admission and awaits disposal of this origin\'s browser and API Peers, closing their sockets and aborting streams. Already-admitted unary calls retain request-level cancellation.',
         throws: ['Error when the URL is invalid or Connection has been disposed.'],
       },
@@ -849,6 +849,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Authenticate one frontend index request, owning a token redirect, 401, or 403. Cookies are `Secure` for native TLS or an explicitly registered HTTPS proxy origin, never because of an advertisement or forwarded header.',
         parameters: [{ name: 'request', description: 'root or configured-index HTTP request.' }, { name: 'response', description: 'response owned when the result is false.' }],
         returns: 'true only when the frontend may serve index.html.',
+      },
+      {
+        signature: 'restoreBrowser?(request: ConnectionIndexRequest): Promise<Response | undefined>',
+        description: 'Migrate a verified legacy browser credential for an origin-owned authenticator, before reading its index.',
+        parameters: [{ name: 'request', description: 'Trusted index request; no migration is attempted for an unverified or already accepted credential.' }],
+        returns: 'Clean redirect after durable migration, a refusal on revocation, or undefined to continue normal authorization.',
       },
       {
         signature: 'authenticatedUrl(baseUrl: string): string',
@@ -9727,6 +9733,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'TranslationSpec',
     declaration: 'export type TranslationSpec = AnonymousTranslationSpec | PaidTranslationSpec;',
+  },
+  {
+    name: 'TrustedOriginOptions',
+    declaration: 'export interface TrustedOriginOptions {\n    readonly authenticate?: (request: ConnectionTrustRequest) => {\n        readonly peer: PeerScope;\n        readonly cookie?: string;\n    } | undefined;\n    readonly restore?: (request: ConnectionTrustRequest, legacyCredential: string) => Promise<string | undefined>;\n}',
   },
   {
     name: 'TurnBoundaryProjection',

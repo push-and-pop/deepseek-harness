@@ -33,6 +33,7 @@ export type {
   ConnectionTrustRequest,
   ClientRequest,
   HostConnectionHandle,
+  TrustedOriginOptions,
   HostConnectionFetch,
   HostConnectionRpc,
   RpcMessage,

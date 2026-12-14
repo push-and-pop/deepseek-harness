@@ -26,7 +26,8 @@ function fixture(dictionary: typeof en | typeof zh = en) {
     return text
   }
   const props: RemoteAccessProps = { ...globals, close: vi.fn(), t, useTailscale: bindSnapshotSelector(client.view),
-    refresh: () => client.refresh(), start: () => client.start(), stop: () => client.stop(), copy: () => client.copy() }
+    refresh: () => client.refresh(), start: () => client.start(), stop: () => client.stop(), copy: () => client.copy(),
+    rotate: () => client.rotate(), revoke: id => client.revoke(id) }
   const noticeProps: RemoteAccessNoticeProps = {
     ...globals, t, useTailscaleNotice: bindSnapshotSelector(client.notice),
     dismissNotice: (id) => { client.dismiss(id) },
@@ -35,6 +36,43 @@ function fixture(dictionary: typeof en | typeof zh = en) {
 }
 
 describe('remote-access settings user behavior', () => {
+  it('refreshes only the QR invitation and requires confirmation before removing an authorized device', async () => {
+    const { client, fetch, props, noticeProps } = fixture()
+    const device = { id: 'a'.repeat(32), name: 'iPhone · Safari', createdAt: 1000 }
+    fetch.mockResolvedValueOnce(response({ state: 'running', url, autoStart: true, devices: [device] }))
+    await client.refresh()
+    render(<><RemoteAccessSection {...props} /><RemoteAccessNotice {...noticeProps} /></>)
+    expect(screen.getByText(device.name)).toBeTruthy()
+    fetch.mockResolvedValueOnce(response({ state: 'running', url: `${url}-new`, autoStart: true, devices: [device] }))
+    fireEvent.click(screen.getByRole('button', { name: en['qr.refresh'] }))
+    await waitFor(() => { expect(fetch.mock.calls.at(-1)?.[0]).toBe('tailscale/rotate') })
+    await waitFor(() => { expect(screen.getByText(en['toast.rotated'])).toBeTruthy() })
+    expect(screen.getByText(device.name)).toBeTruthy()
+    const remove = en['devices.removeLabel'].replace('{name}', device.name)
+    fireEvent.click(screen.getByRole('button', { name: remove }))
+    expect(fetch).toHaveBeenCalledTimes(2)
+    fireEvent.click(screen.getByRole('button', { name: en['devices.cancel'] }))
+    expect(fetch).toHaveBeenCalledTimes(2)
+    fireEvent.click(screen.getByRole('button', { name: remove }))
+    fetch.mockResolvedValueOnce(response({ state: 'running', url, autoStart: true, devices: [] }))
+    fireEvent.click(screen.getByRole('button', { name: en['devices.confirmButton'] }))
+    await waitFor(() => { expect(screen.queryByText(device.name)).toBeNull() })
+    expect(fetch.mock.calls.at(-1)?.[0]).toBe('tailscale/revoke')
+    expect(fetch.mock.calls.at(-1)?.[1].body).toBe(JSON.stringify({ id: device.id }))
+  })
+
+  it('lets the owner disable automatic restoration even when Tailscale is offline', async () => {
+    const { client, fetch, props } = fixture()
+    fetch.mockResolvedValueOnce(response({ state: 'offline', autoStart: true, devices: [] }))
+    await client.refresh()
+    render(<RemoteAccessSection {...props} />)
+    const stop = screen.getByRole('button', { name: en.stop })
+    expect(stop.hasAttribute('disabled')).toBe(false)
+    fetch.mockResolvedValueOnce(response({ state: 'offline', autoStart: false, devices: [] }))
+    fireEvent.click(stop)
+    await waitFor(() => { expect(fetch.mock.calls.at(-1)?.[0]).toBe('tailscale/stop') })
+  })
+
   it('guides setup without starting a connection and reports the enabled state after a user click', async () => {
     const { client, fetch, copy, props, noticeProps } = fixture()
     await client.refresh()

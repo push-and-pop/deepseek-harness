@@ -1,3 +1,10 @@
+/** Public device metadata; credentials and token hashes never cross the management response. */
+export interface TailscaleDevice {
+  readonly id: string
+  readonly name: string
+  readonly createdAt: number
+}
+
 /** Local management responses; the login URL is secret and must not be persisted or logged. */
 export interface TailscaleStatus {
   readonly state: 'not-installed' | 'needs-login' | 'offline' | 'ready' | 'running' | 'error'
@@ -5,6 +12,8 @@ export interface TailscaleStatus {
   readonly url?: string
   readonly code?: string
   readonly error?: string
+  readonly autoStart?: boolean
+  readonly devices?: readonly TailscaleDevice[]
 }
 
 /** Validated plugin deployment choices. */

@@ -183,7 +183,8 @@ describe('management response validation and dictionaries', () => {
       expect(en[key].length).toBeGreaterThan(10)
       expect(zh[key].length).toBeGreaterThan(5)
     }
-    expect(en.lifetime).toContain('Enable it again')
+    expect(en.lifetime).toContain('restores it after restart')
+    expect(zh.lifetime).toContain('重启后自动恢复')
     expect(zh.security).toContain('令牌')
   })
 })

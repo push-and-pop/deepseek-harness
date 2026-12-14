@@ -356,6 +356,18 @@ export class BrowserAuth {
     return this.authenticate(request, secure)?.version === COOKIE_PAYLOAD_VERSION
   }
 
+  /** Return only an already verified legacy browser credential to its trusted migration owner.
+   * @param request Host and Cookie headers.
+   * @param secure Whether the verified audience uses HTTPS.
+   * @returns Exact signed browser cookie, or undefined; never an API credential.
+   */
+  browserCredential(request: ConnectionTrustRequest, secure: boolean): string | undefined {
+    if (!this.isAuthenticated(request, secure)) return undefined
+    const authority = requestAudience(request.headers, secure)
+    const value = header(request.headers, 'cookie')
+    return authority === undefined || value === undefined ? undefined : cookieValue(value, cookieName(authority))
+  }
+
   /**
    * Verify an API credential without creating or reviving its operator.
    * @param request - request headers carrying Host and Cookie.
