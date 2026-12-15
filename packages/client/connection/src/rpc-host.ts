@@ -2,24 +2,18 @@
 
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
-import type { PeerId, PeerScope, Principal } from '@deepseek-ai/dsh-typert-protocol'
+import type { PeerScope, Principal } from '@deepseek-ai/dsh-typert-protocol'
 import type { ConnectionInteractions } from './connect-protocol.ts'
-import {
-  RpcId,
-  type ClientRequest,
-  type RpcId as RpcIdType,
-} from './rpc.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { ClientRequest, RpcId as RpcIdType } from './rpc.ts'
 import { clientRequestSchema } from './rpc-schema.ts'
 import { bridge } from './http-bridge.ts'
 import { isRemoteAuthority, isTrustedApiRequest } from './api-request-trust.ts'
 import { API_PATH } from './api-path.ts'
-import type { BrowserAuth } from './browser-auth.ts'
 import { Peer } from './peer.ts'
+import type { ConnectionAuthentication } from './authentication.ts'
 import type {
   PeerAdmission,
-  ConnectionAdmission,
-  ConnectionIndexRequest,
-  ConnectionIndexResponse,
   ConnectionFetchRoute,
   ConnectionFetchHandler,
   HostConnectionFetch,
@@ -27,30 +21,31 @@ import type {
   ConnectionRpcFailure,
   ConnectionRpcHandler,
   ConnectionRpcResult,
-  ConnectionRequestRejection,
   ConnectionTrustRequest,
   HostConnectionHandle,
   TrustedOriginOptions,
+  BrowserRestoreRequest,
   HostConnectionRpc,
 } from './rpc.ts'
 
-const INVALID_REQUEST_RPC_ID = RpcId('invalid-request')
-const CHANNEL_PATTERN = /^\/[A-Za-z0-9._~-]+$/
-const ENDPOINT_SEGMENT_PATTERN = /^[A-Za-z0-9_$.-]+$/
-
-interface PeerRecord {
-  readonly peer: Peer
-  readonly origin?: string
-  ownsSocket: boolean
-}
-
+/** One exact HTTPS proxy origin, retained while any registration holds it. */
 interface TrustedOrigin {
   readonly url: URL
   readonly registrations: Set<symbol>
-  readonly browserPeer: Peer
   readonly authenticate: TrustedOriginOptions['authenticate']
   readonly restore: TrustedOriginOptions['restore']
   readonly authenticatedPeers: Set<PeerScope>
+}
+
+const INVALID_REQUEST_RPC_ID = brandString<RpcIdType>('invalid-request')
+const CHANNEL_PATTERN = /^\/[A-Za-z0-9._~-]+$/
+const ENDPOINT_SEGMENT_PATTERN = /^[A-Za-z0-9_$.-]+$/
+
+/** Read one request header from either carrier representation. */
+function requestHeader(request: ConnectionTrustRequest, name: string): string | undefined {
+  if (request.headers instanceof Headers) return request.headers.get(name) ?? undefined
+  const value = request.headers[name]
+  return typeof value === 'string' ? value : undefined
 }
 
 interface ConnectionRpcInterceptor {
@@ -79,17 +74,27 @@ declare module '@deepseek-ai/cordis' {
 
 /** Host Connection service whose channel registrations belong to the caller fiber. */
 export class HostConnectionService extends Service implements HostConnectionHandle {
-  /** The owner Peer shared by browser connections outside dynamically registered origins. */
+  /** Connection-owned Peer for trusted in-process callers, not network authentication. */
   readonly browserPeer: PeerScope
-  private readonly peers = new Map<PeerId, PeerRecord>()
+  readonly authentication: ConnectionAuthentication
   private readonly owner: Context
+  /**
+   * Same object as {@link authentication}, read without the service proxy.
+   *
+   * The proxy forwards any `connection.<name>` property to the nested service of that name, so
+   * `this.authentication` inside a method would demand `connection.authentication` from the
+   * *calling* fiber. Internal verification must not depend on the caller's injection.
+   */
+  private readonly verifier: ConnectionAuthentication
   private disposed = false
   private readonly interceptors = new Map<string, ConnectionRpcInterceptor>()
   private readonly fetchRoutes = new Map<string, RegisteredFetchRoute>()
-
   private readonly trustedOrigins = new Map<string, TrustedOrigin>()
 
-  /** Whether configuration or a live HTTPS proxy registration grants a remote authority. */
+  /**
+   * Whether configuration or a live HTTPS proxy registration grants a remote authority.
+   * @returns true for a remote `trustedHosts` entry or a registered non-loopback origin.
+   */
   get allowsRemoteAuthorities(): boolean {
     return this.trustedHosts.some(isRemoteAuthority)
       || [...this.trustedOrigins.values()].some(registration => isRemoteAuthority(registration.url.host))
@@ -111,13 +116,13 @@ export class HostConnectionService extends Service implements HostConnectionHand
     return this.ctx.effect(() => {
       if (this.disposed) throw new Error('connection: cannot register a trusted origin after disposal')
       const existing = this.trustedOrigins.get(key)
-      if (existing !== undefined && (existing.authenticate !== options?.authenticate || existing.restore !== options?.restore)) {
+      if (existing !== undefined
+        && (existing.authenticate !== options?.authenticate || existing.restore !== options?.restore)) {
         throw new Error('connection: a trusted origin cannot mix different browser authentication owners')
       }
       const registration = existing ?? {
         url,
         registrations: new Set<symbol>(),
-        browserPeer: new Peer(this.owner, { principal: { kind: 'owner' } }),
         authenticate: options?.authenticate,
         restore: options?.restore,
         authenticatedPeers: new Set<PeerScope>(),
@@ -128,13 +133,7 @@ export class HostConnectionService extends Service implements HostConnectionHand
         registration.registrations.delete(token)
         if (registration.registrations.size !== 0) return
         this.trustedOrigins.delete(key)
-        const peers: PeerScope[] = [registration.browserPeer, ...registration.authenticatedPeers]
-        for (const [id, record] of this.peers) {
-          if (record.origin !== key) continue
-          this.peers.delete(id)
-          peers.push(record.peer)
-        }
-        await Promise.all(peers.map(peer => peer.dispose()))
+        await Promise.all([...registration.authenticatedPeers].map(peer => peer.dispose()))
       }
     }, `client-connection: trusted origin ${key}`)
   }
@@ -143,24 +142,31 @@ export class HostConnectionService extends Service implements HostConnectionHand
    * Provide the Host half over the active HTTP server.
    * @param ctx - owning Connection plugin context.
    * @param trustedHosts - deployment authorities accepted by the Host/Origin fence.
-   * @param browserAuth - process token and persistent browser-session owner.
    */
   constructor(
     ctx: Context,
     private readonly trustedHosts: readonly string[],
-    private readonly browserAuth: BrowserAuth,
   ) {
     super(ctx, 'connection')
     this.owner = ctx
+    this.authentication = ctx['connection.authentication']
+    this.verifier = this.authentication
     this.browserPeer = new Peer(ctx, { principal: { kind: 'owner' } })
     ctx.effect(() => async () => {
       this.disposed = true
-      const peers = [this.browserPeer, ...Array.from(this.peers.values(), record => record.peer),
-        ...Array.from(this.trustedOrigins.values()).flatMap(registration => [registration.browserPeer, ...registration.authenticatedPeers])]
-      this.peers.clear()
+      const originPeers = [...this.trustedOrigins.values()].flatMap(registration => [...registration.authenticatedPeers])
       this.trustedOrigins.clear()
-      await Promise.all(peers.map(peer => peer.dispose()))
+      await Promise.all([this.browserPeer, ...originPeers].map(peer => peer.dispose()))
     }, 'client-connection: Peer scopes')
+    ctx.on('webserver/authorize', (request, policy) => {
+      const facts = { ...request, url: request.url.href }
+      if (!this.isTrustedRequest(facts)) return { kind: 'deny', status: 403 }
+      if (policy === 'anonymous') return { kind: 'allow' }
+      const admission = this.admission(facts)
+      return 'rejection' in admission
+        ? { kind: 'deny', status: admission.rejection }
+        : { kind: 'allow', peer: admission.peer }
+    })
   }
 
   /** Generic channel registry scoped to the Context reading this service. */
@@ -181,66 +187,42 @@ export class HostConnectionService extends Service implements HostConnectionHand
     }
   }
 
-  /** Apply the Host/Origin fence and require an authenticated live Peer. */
-  requestRejection(request: ConnectionTrustRequest): ConnectionRequestRejection {
-    const admission = this.admit(request)
-    return 'rejection' in admission ? admission.rejection : undefined
+  /** Apply the carrier source policy and accept the first successful provider. */
+  admit(request: ConnectionTrustRequest): PeerAdmission {
+    return this.admission(request)
   }
 
-  /** Browser requests share an owner Peer; API HTTP does not depend on an attached socket. */
-  admit(request: ConnectionTrustRequest): PeerAdmission {
-    if (!this.isTrusted(request)) return { rejection: 403 }
+  /** Apply the source policy, preferring an origin-owned authenticator. */
+  private admission(request: ConnectionTrustRequest): PeerAdmission {
+    if (!this.isTrustedRequest(request)) return { rejection: 403 }
     if (this.disposed) return { rejection: 401 }
     const registration = this.registeredOrigin(request)
     if (registration?.authenticate !== undefined) {
       const accepted = this.authenticateRegistered(request, registration)
       return accepted === undefined ? { rejection: 401 } : { peer: accepted.peer }
     }
-    const secure = this.isSecure(request)
-    if (this.browserAuth.isAuthenticated(request, secure)) {
-      const registration = this.registeredOrigin(request)
-      return { peer: registration?.browserPeer ?? this.browserPeer }
-    }
-    const id = this.browserAuth.authenticateApi(request, secure)
-    const record = id === undefined ? undefined : this.peers.get(id)
-    return record === undefined ? { rejection: 401 } : { peer: record.peer }
+    return this.verifier.authenticate(request)
   }
 
-  /** Create one in-process Peer owned by the Context that read this service. */
-  createPeer(options: { readonly principal: Principal; readonly interactions?: ConnectionInteractions }): PeerScope {
-    return new Peer(this.ctx, options)
-  }
-
-  /** Claim API socket ownership synchronously; callers release on termination or failed upgrade. */
-  admitConnection(request: ConnectionTrustRequest): ConnectionAdmission {
-    const admission = this.admit(request)
-    if ('rejection' in admission) return admission
-    const record = this.peers.get(admission.peer.id)
-    if (record === undefined) return { ...admission, release: () => Promise.resolve() }
-    if (record.ownsSocket) return { rejection: 409 }
-    record.ownsSocket = true
-    let released: Promise<void> | undefined
-    return {
-      peer: record.peer,
-      release: () => {
-        if (released !== undefined) return released
-        this.peers.delete(record.peer.id)
-        released = record.peer.dispose()
-        return released
-      },
-    }
-  }
-
-  private authenticateRegistered(request: ConnectionTrustRequest, registration: TrustedOrigin) {
+  /** Run a registered authenticator and retain its Peer for origin release. */
+  private authenticateRegistered(
+    request: ConnectionTrustRequest,
+    registration: TrustedOrigin,
+  ): { readonly peer: PeerScope; readonly cookie?: string } | undefined {
     const accepted = registration.authenticate?.(request)
     if (accepted === undefined || accepted.peer.signal.aborted) return undefined
     if (!registration.authenticatedPeers.has(accepted.peer)) {
       registration.authenticatedPeers.add(accepted.peer)
-      accepted.peer.signal.addEventListener('abort', () => { registration.authenticatedPeers.delete(accepted.peer) }, { once: true })
+      accepted.peer.signal.addEventListener(
+        'abort',
+        () => { registration.authenticatedPeers.delete(accepted.peer) },
+        { once: true },
+      )
     }
     return accepted
   }
 
+  /** The origin registration matching this request's Host, if any. */
   private registeredOrigin(request: ConnectionTrustRequest): TrustedOrigin | undefined {
     if (this.trustedOrigins.size === 0) return undefined
     const host = requestHeader(request, 'host')
@@ -252,11 +234,51 @@ export class HostConnectionService extends Service implements HostConnectionHand
     return this.trustedOrigins.get(url.origin)
   }
 
-  private isSecure(request: ConnectionTrustRequest): boolean {
-    return this.owner.get('webServer')?.protocol === 'https:' || this.registeredOrigin(request) !== undefined
+  /** Migrate an already verified old browser credential before exposing an origin-owned authority.
+   * @param request Trusted request carrying a browser credential a login provider already verified.
+   * @returns Redirect with the committed replacement cookie, refusal, or no migration.
+   */
+  async restoreBrowser(request: BrowserRestoreRequest): Promise<Response | undefined> {
+    if (this.disposed || request.method !== 'GET' || !this.isTrustedRequest(request)) return undefined
+    const registration = this.registeredOrigin(request)
+    if (registration?.restore === undefined || this.authenticateRegistered(request, registration) !== undefined) {
+      return undefined
+    }
+    if ('rejection' in this.verifier.authenticate(request)) return undefined
+    const legacy = requestHeader(request, 'cookie')
+    if (legacy === undefined) return undefined
+    let cookie: string | undefined
+    try { cookie = await registration.restore(request, legacy) }
+    catch (_error) {
+      return new Response(null, {
+        status: 503, headers: { 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' },
+      })
+    }
+    if (this.disposed) {
+      return new Response(null, {
+        status: 401, headers: { 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' },
+      })
+    }
+    if (cookie === undefined) return undefined
+    return new Response(null, {
+      status: 303,
+      headers: {
+        location: './', 'set-cookie': cookie, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer',
+      },
+    })
   }
 
-  private isTrusted(request: ConnectionTrustRequest): boolean {
+  /** Create one in-process Peer owned by the Context that read this service. */
+  createPeer(options: {
+    readonly principal: Principal
+    readonly interactions?: ConnectionInteractions
+  }): PeerScope {
+    if (this.disposed) throw new Error('connection: cannot create a Peer after disposal')
+    return new Peer(this.ctx, options)
+  }
+
+  /** Check the deployment's request-source policy without credential verification. */
+  private isTrustedRequest(request: ConnectionTrustRequest): boolean {
     const carrier = this.owner.get('webServer')
     const registered = this.registeredOrigin(request)
     if (registered !== undefined) {
@@ -267,75 +289,6 @@ export class HostConnectionService extends Service implements HostConnectionHand
       return isTrustedApiRequest(request, [`${url.hostname}:${url.port || '443'}`], carrier?.host, 'https:')
     }
     return isTrustedApiRequest(request, this.trustedHosts, carrier?.host, carrier?.protocol ?? 'http:')
-  }
-
-  private publishPeer(interactions: ConnectionInteractions, origin: string | undefined): PeerId {
-    const peer = new Peer(this.owner, { principal: { kind: 'owner' }, interactions })
-    this.peers.set(peer.id, { peer, ownsSocket: false, ...origin === undefined ? {} : { origin } })
-    return peer.id
-  }
-
-  /**
-   * Authenticate and publish a credential before sending the connect redirect.
-   * @param request - launch-token request on /connect.
-   * @param response - response owned to completion.
-   */
-  authorizeConnect(request: ConnectionIndexRequest, response: ConnectionIndexResponse): void {
-    if (!this.isTrusted(request) || this.disposed || this.registeredOrigin(request)?.authenticate !== undefined) {
-      response.writeHead(this.disposed ? 401 : 403)
-      response.end(this.disposed ? 'unauthorized' : 'forbidden')
-      return
-    }
-    this.browserAuth.authorizeConnect(request, response,
-      this.isSecure(request), interactions => this.publishPeer(interactions, this.registeredOrigin(request)?.url.origin))
-  }
-
-  /** Migrate an already verified old browser cookie before exposing any origin-owned authority.
-   * @param request Index request carrying the old browser credential.
-   * @returns Redirect with the committed replacement cookie, refusal, or no migration.
-   */
-  async restoreBrowser(request: ConnectionIndexRequest): Promise<Response | undefined> {
-    if (this.disposed || request.method !== 'GET' || !this.isTrusted(request)) return undefined
-    const registration = this.registeredOrigin(request)
-    if (registration?.authenticate === undefined || registration.restore === undefined
-      || this.authenticateRegistered(request, registration) !== undefined) return undefined
-    const legacy = this.browserAuth.browserCredential(request, this.isSecure(request))
-    if (legacy === undefined) return undefined
-    let cookie: string | undefined
-    try { cookie = await registration.restore(request, legacy) }
-    catch (_error) { return new Response(null, { status: 503, headers: { 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' } }) }
-    if (this.disposed || this.registeredOrigin(request) !== registration) return new Response(null, { status: 403,
-      headers: { 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' } })
-    if (cookie === undefined) return undefined
-    return new Response(null, { status: 303, headers: {
-      location: './', 'set-cookie': cookie, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer',
-    } })
-  }
-
-  /** Authenticate an index request with the same trust policy as API admission. */
-  authorizeIndex(request: ConnectionIndexRequest, response: ConnectionIndexResponse): boolean {
-    if (!this.isTrusted(request) || this.disposed) {
-      response.writeHead(this.disposed ? 401 : 403, { 'cache-control': 'no-store' })
-      response.end(this.disposed ? 'unauthorized' : 'forbidden')
-      return false
-    }
-    const registration = this.registeredOrigin(request)
-    if (registration?.authenticate !== undefined) {
-      const accepted = this.authenticateRegistered(request, registration)
-      if (accepted === undefined) {
-        response.writeHead(401, { 'cache-control': 'no-store', 'content-type': 'text/plain; charset=utf-8' })
-        response.end('dsh device authorization required; scan a new QR code on this PC.\n')
-        return false
-      }
-      if (accepted.cookie !== undefined) response.writeHead(200, { 'set-cookie': accepted.cookie, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' })
-      return true
-    }
-    return this.browserAuth.authorizeIndex(request, response, this.isSecure(request))
-  }
-
-  /** Add this process's launch token to the clean application URL. */
-  authenticatedUrl(baseUrl: string): string {
-    return this.browserAuth.authenticatedUrl(baseUrl)
   }
 
   /**
@@ -399,20 +352,17 @@ export class HostConnectionService extends Service implements HostConnectionHand
     const route: WebRoute = {
       kind: 'prefix',
       path: channel,
-      handler: async (req, res) => {
-        const admission = this.admit(req)
-        if ('rejection' in admission) {
-          res.writeHead(admission.rejection)
-          res.end(admission.rejection === 401 ? 'unauthorized' : 'forbidden')
-          return
-        }
-        await bridge(req, res, fetchHandler, admission.peer)
+      auth: 'required',
+      handler: async (req, res, peer) => {
+        if (peer === undefined || res.destroyed) return
+        await bridge(req, res, fetchHandler, peer)
       },
     }
-    return owner.effect(
-      () => owner.webServer.register(route),
-      `client-connection: ${channel} rpc channel`,
-    )
+    return owner.effect(() => {
+      const webServer = owner.get('webServer')
+      if (webServer === undefined) throw new Error('connection: RPC channels require a WebServer')
+      return webServer.register(route)
+    }, `client-connection: ${channel} rpc channel`)
   }
 
   private registerInterceptor(
@@ -438,12 +388,6 @@ export class HostConnectionService extends Service implements HostConnectionHand
       }
     }, `client-connection: ${channel} rpc interceptor`)
   }
-}
-
-function requestHeader(request: ConnectionTrustRequest, name: string): string | undefined {
-  if (request.headers instanceof Headers) return request.headers.get(name) ?? undefined
-  const value = request.headers[name]
-  return typeof value === 'string' ? value : undefined
 }
 
 function rpcFetchHandler(
@@ -495,7 +439,7 @@ function rpcFetchHandler(
 
 function invalidEnvelopeResponse(body: unknown, issues: readonly object[]): Response {
   const rawId = (body as { rpcId?: unknown } | null)?.rpcId
-  const rpcId = typeof rawId === 'string' ? RpcId(rawId) : INVALID_REQUEST_RPC_ID
+  const rpcId = typeof rawId === 'string' ? brandString<RpcIdType>(rawId) : INVALID_REQUEST_RPC_ID
   return errorResponse(rpcId, {
     code: 'gateway/bad-request',
     message: 'invalid client-request message',

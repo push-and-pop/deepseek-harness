@@ -163,14 +163,20 @@ export class TailscaleLink {
 
   /** Migrate a credential that Connection has already verified; retain a replay tombstone after device removal.
    * @param origin Verified HTTPS audience.
-   * @param legacy Exact verified old browser cookie, never a whole Cookie header.
+   * @param legacy Verified legacy Cookie header, of which this origin's own device cookie is never part.
    * @param agent Display-only User-Agent.
    * @returns Replacement device cookie, or undefined if this legacy credential was revoked or limits are reached.
    */
   async migrate(origin: string, legacy: string, agent: string): Promise<string | undefined> {
-    const fingerprint = digest(legacy)
-    const id = digest(`legacy-id\\0${legacy}`).slice(0, 32)
-    const credential = createHash('sha256').update(`legacy-token\\0${legacy}`).digest('base64url')
+    // Connection hands over the request's whole Cookie header. A browser that already holds this origin's
+    // device cookie sends it alongside the legacy login, so the tombstone binds only the legacy names.
+    const name = cookieName(origin)
+    const credential = (legacy.split(';').map(part => part.trim()).filter(part => part !== '' && !part.startsWith(`${name}=`))
+      .join('; '))
+    if (credential === '') return undefined
+    const fingerprint = digest(credential)
+    const id = digest(`legacy-id\\0${credential}`).slice(0, 32)
+    const token = createHash('sha256').update(`legacy-token\\0${credential}`).digest('base64url')
     let allowed = false
     await this.modify((value) => {
       if (value.legacy.includes(fingerprint)) {
@@ -180,10 +186,10 @@ export class TailscaleLink {
       if (value.legacy.length >= 1000 || value.devices.length >= 100) return value
       allowed = true
       return { ...value, secret: secret(), legacy: [...value.legacy, fingerprint], devices: [...value.devices, {
-        id, origin, name: deviceName(agent), createdAt: Date.now(), tokenHash: digest(credential),
+        id, origin, name: deviceName(agent), createdAt: Date.now(), tokenHash: digest(token),
       }] }
     })
-    return allowed ? this.cookie(origin, `${id}.${credential}`) : undefined
+    return allowed ? this.cookie(origin, `${id}.${token}`) : undefined
   }
 
   private cookie(origin: string, value: string): string {

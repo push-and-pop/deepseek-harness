@@ -3,7 +3,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore, { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import { SESSION_FORMAT_VERSION, type SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionHeader } from '@deepseek-ai/dsh-session'
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -29,6 +32,7 @@ async function harness() {
   contexts.push(ctx)
   await ctx.plugin(SessionStore)
   await ctx.plugin(JsonlPersistence, { root: join(directory, 'sessions'), compression: 'none' })
+  await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(Storage)
   ctx.storage.backend.register('memory', new MemoryStorageBackend())
   const domain = new DomainFacility(ctx, { backend: 'memory', routes: {} })
@@ -42,7 +46,9 @@ async function harness() {
   const removed: SessionId[] = []
   ctx.on('api-session/removed', (id) => { removed.push(id) })
   async function stored(id: string, fields: Partial<SessionHeader> = {}) {
-    const header: SessionHeader = { version: SESSION_FORMAT_VERSION, id: SessionId(id), createdAt: 1, cwd, isSeeded: false, ...fields }
+    const header: SessionHeader = {
+      version: SESSION_FORMAT_VERSION, id: brandString<SessionId>(id), createdAt: 1, cwd, isSeeded: false, ...fields,
+    }
     const writer = await ctx.sessionPersistence.create(header)
     await writer.flush()
     await writer.close()
@@ -134,10 +140,10 @@ describe('permanent Session deletion', () => {
     const h = await harness()
     const root = await h.stored('live-root')
     const child = await h.stored('live-child', { parentSession: root.id, origin: 'subagent' })
-    const rootWriter = await h.ctx.sessionPersistence.open(root.id, 'write')
-    const childWriter = await h.ctx.sessionPersistence.open(child.id, 'write')
-    const rootSession = h.ctx.sessions.prepare(root.id, { meta: root })
-    const childSession = h.ctx.sessions.prepare(child.id, { meta: child })
+    const rootData = await h.ctx.sessionData.open(root.id, { mode: 'write' })
+    const childData = await h.ctx.sessionData.open(child.id, { mode: 'write' })
+    const rootSession = h.ctx.sessions.prepare(rootData, { mode: 'restore' })
+    const childSession = h.ctx.sessions.prepare(childData, { mode: 'restore' })
     const detachRoot = h.ctx.sessions.enter(rootSession)
     const detachChild = h.ctx.sessions.enter(childSession)
     h.ctx.sessions.announce(rootSession)
@@ -146,8 +152,8 @@ describe('permanent Session deletion', () => {
     const childAgent = { id: child.id, session: childSession, status: 'idle', ctx: h.ctx } as Agent
     h.live.set(root.id, rootAgent)
     h.live.set(child.id, childAgent)
-    h.controller.own({ agent: rootAgent, dispose: async () => { await rootWriter.close(); detachRoot(); h.live.delete(root.id) } })
-    const drainDescendants = vi.fn(async () => { await childWriter.close(); detachChild(); h.live.delete(child.id) })
+    h.controller.own({ agent: rootAgent, dispose: async () => { await rootData.close(); detachRoot(); h.live.delete(root.id) } })
+    const drainDescendants = vi.fn(async () => { await childData.close(); detachChild(); h.live.delete(child.id) })
     h.ctx.provide('subagents', { drainDescendants } as never)
     await h.controller.deleteSession(root.id)
     expect(drainDescendants).toHaveBeenCalledWith([rootAgent], { idleOnly: true })
@@ -164,7 +170,12 @@ describe('permanent Session deletion', () => {
     const writer = await h.ctx.sessionPersistence.open(header.id, 'write')
     await expect(h.controller.deleteSession(header.id)).rejects.toMatchObject({ code: 'session/writer-held' })
     await writer.close()
-    h.ctx.sessions.create(header.id, { meta: header })
+    // An unowned live Session still refuses deletion until its owner releases it. The Session
+    // already exists on disk, so it is opened and entered rather than created from scratch.
+    const data = await h.ctx.sessionData.open(header.id, { mode: 'write' })
+    const liveSession = h.ctx.sessions.prepare(data, { mode: 'restore' })
+    h.ctx.sessions.enter(liveSession)
+    h.ctx.sessions.announce(liveSession)
     await expect(h.controller.deleteSession(header.id)).rejects.toMatchObject({ code: 'session/delete-busy' })
     expect(await h.ctx.sessionPersistence.stat(header.id)).toBeDefined()
     expect(h.workspace.sessionIds).toEqual([header.id])
@@ -173,13 +184,13 @@ describe('permanent Session deletion', () => {
   it('awaits its owned Agent disposal before acquiring deletion ownership', async () => {
     const h = await harness()
     const header = await h.stored('live')
-    const writer = await h.ctx.sessionPersistence.open(header.id, 'write')
-    const session = h.ctx.sessions.prepare(header.id, { meta: header })
+    const data = await h.ctx.sessionData.open(header.id, { mode: 'write' })
+    const session = h.ctx.sessions.prepare(data, { mode: 'restore' })
     const detach = h.ctx.sessions.enter(session)
     h.ctx.sessions.announce(session)
     const agent = { id: header.id, session, status: 'idle', ctx: h.ctx } as Agent
     h.live.set(header.id, agent)
-    const dispose = vi.fn(async () => { await writer.close(); detach(); h.live.delete(header.id) })
+    const dispose = vi.fn(async () => { await data.close(); detach(); h.live.delete(header.id) })
     h.controller.own({ agent, dispose })
     await h.controller.deleteSession(header.id)
     expect(dispose).toHaveBeenCalledOnce()

@@ -10,7 +10,7 @@ import { RemoteAccessSection, RemoteAccessNotice } from './RemoteAccessSection.t
 import type { RemoteAccessInjected, RemoteAccessNoticeInjected } from './RemoteAccessSection.tsx'
 import { en, zh, type TailscaleKey } from './locales.ts'
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     /** Private remote-access settings copy. */
     tailscale: TailscaleKey

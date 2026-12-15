@@ -94,8 +94,42 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     authenticatedUrl: origin => link.url(origin),
   }, ctx.webServer.getOrigin())
   const snapshot = (status: TailscaleStatus): TailscaleStatus => ({ ...status, autoStart: link.enabled, devices: link.devices() })
+  // Managed origins own their credentials: the shared launch-token and API logins stay closed there,
+  // and an already signed-in browser is migrated onto this origin's own device cookie before admission.
+  ctx.on('webserver/request', async (req, res, next) => {
+    const origin = requested ? controller.activeOrigin() : undefined
+    if (origin === undefined) { await next(); return }
+    let matches = false
+    try { matches = new URL(`https://${req.headers.host ?? ''}`).origin === origin } catch (_error) { matches = false }
+    if (!matches) { await next(); return }
+    const url = new URL(req.url ?? '/', 'https://dsh.invalid')
+    if (url.pathname === '/connect') {
+      res.writeHead(403, { 'cache-control': 'no-store', 'content-type': 'text/plain; charset=utf-8' })
+      res.end('device pairing required; scan a new QR code on this PC.\n')
+      return
+    }
+    /** Document loads are the only responses a browser login may be migrated or refreshed on. */
+    const page = url.pathname === '/' || url.pathname.endsWith('/index.html')
+    if (req.method === 'GET' && page) {
+      const restored = await ctx.connection.restoreBrowser?.(req)
+      if (restored !== undefined) {
+        const headers = Object.fromEntries(restored.headers)
+        if (restored.status === 303) headers.location = '/'
+        res.writeHead(restored.status, headers)
+        res.end()
+        return
+      }
+      const device = link.authenticate(origin, req)
+      if (device !== undefined) {
+        res.setHeader('set-cookie', device.cookie)
+        res.setHeader('cache-control', 'no-store')
+        res.setHeader('referrer-policy', 'no-referrer')
+      }
+    }
+    await next()
+  })
   ctx.effect(() => ctx.webServer.register({
-    kind: 'exact', path: '/tailscale/connect',
+    kind: 'exact', path: '/tailscale/connect', auth: 'anonymous',
     handler: async (req, res) => {
       const restored = requested ? await ctx.connection.restoreBrowser?.(req) : undefined
       if (restored !== undefined) {
@@ -137,7 +171,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   }
   for (const action of ['status', 'start', 'stop', 'rotate', 'revoke'] as const) {
     ctx.effect(() => ctx.webServer.register({
-      kind: 'exact', path: `/tailscale/${action}`,
+      kind: 'exact', path: `/tailscale/${action}`, auth: 'anonymous',
       handler: async (req, res) => {
         if (!isLocalHost(req)) { send(res, 403, { state: 'error', code: 'forbidden' }); return }
         const admission = ctx.connection.admit(req)

@@ -98,36 +98,29 @@ export type RpcMessage = ClientRequest | ServerResponse
 export interface ConnectionTrustRequest {
   /** Request headers supplied by either the Fetch or node:http representation. */
   readonly headers: Headers | Readonly<Record<string, string | readonly string[] | undefined>>
-}
-
-/** HTTP status returned before dispatch, or undefined when the request may proceed. */
-export type ConnectionRequestRejection = 401 | 403 | undefined
-
-/** Root/index request facts used by the browser-token exchange. */
-export interface ConnectionIndexRequest extends ConnectionTrustRequest {
+  /** Cancellation of a Fetch request. */
+  readonly signal?: AbortSignal | undefined
+  /** Current disconnection state of a Node carrier. */
+  readonly socket?: { readonly destroyed: boolean } | undefined
+  /** Method and target supplied by the HTTP carrier. */
   readonly method?: string | undefined
   readonly url?: string | undefined
 }
 
-/** Root/index response operations owned by the browser-token exchange. */
-export interface ConnectionIndexResponse {
-  writeHead(status: number, headers?: Readonly<Record<string, string>>): unknown
-  end(body?: string): unknown
+/** A credential verifier returning the existing Peer this request may represent. */
+export interface AuthenticationProvider {
+  /**
+   * Verify one request using this implementation's credentials.
+   * @param request - current request headers and cancellation facts.
+   * @returns a provider-owned Peer, or undefined to try the next provider.
+   */
+  authenticate(request: ConnectionTrustRequest): PeerScope | undefined
 }
 
 /** Outcome of admitting one request: the Peer it speaks for, or the status refusing it. */
 export type PeerAdmission =
   | { readonly peer: PeerScope }
-  | { readonly rejection: 401 | 403 }
-
-/** Socket admission claims API ownership until its carrier calls release, including failed upgrades. */
-export type ConnectionAdmission =
-  | {
-    readonly peer: PeerScope
-    /** Remove and dispose an API Peer; browser releases leave the shared browser Peer intact. */
-    readonly release: () => Promise<void>
-  }
-  | { readonly rejection: 401 | 403 | 409 }
+  | { readonly rejection: 401 | 403 | 503 }
 
 /**
  * Handler invoked after Connection has decoded the transport envelope.
@@ -155,7 +148,11 @@ export interface ConnectionFetchRoute {
   readonly path: string
   /** Methods this route owns. Other methods continue through normal shared-channel dispatch. */
   readonly methods: readonly ConnectionFetchMethod[]
-  /** Buffered requests obey the configured JSON cap; streaming requests arrive with backpressure and no aggregate cap. */
+  /**
+   * Buffered requests obey the configured JSON cap; streaming requests arrive
+   * with backpressure and no aggregate cap. GET and HEAD requests never carry
+   * a request body in either mode.
+   */
   readonly requestBody: ConnectionRequestBodyMode
   /**
    * Handle one request after the physical carrier has applied its trust and
@@ -202,16 +199,23 @@ export interface HostConnectionRpc {
   ): () => Promise<void>
 }
 
-/** Browser credentials owned by an exact trusted HTTPS origin rather than the global launch-token cookie. */
+/** Browser credentials owned by an exact trusted HTTPS origin rather than a global login provider. */
 export interface TrustedOriginOptions {
-  /** Authenticate every index, RPC, and socket request; undefined denies without falling back to global cookies.
+  /** Authenticate every index, RPC, and socket request; undefined denies without falling back to global credentials.
    * Returned Peers are disposed when this origin is released; cookie, when present, renews index responses.
    */
   readonly authenticate?: (request: ConnectionTrustRequest) => { readonly peer: PeerScope; readonly cookie?: string } | undefined
-  /** Durably migrate a verified old browser credential before admitting it; return a replacement cookie or deny.
-   * The migration owner must remember revoked legacy credentials so replay cannot re-enroll a deleted device.
+  /** Durably migrate an already verified old browser credential before admitting it; return a replacement cookie or deny.
+   * The credential is the request's Cookie header that a registered login provider has already verified. The migration
+   * owner must remember revoked legacy credentials so replay cannot re-enroll a deleted device.
    */
   readonly restore?: (request: ConnectionTrustRequest, legacyCredential: string) => Promise<string | undefined>
+}
+
+/** Request facts available to browser credential migration. */
+export interface BrowserRestoreRequest extends ConnectionTrustRequest {
+  readonly method?: string | undefined
+  readonly url?: string | undefined
 }
 
 /** Host `ctx.connection` members consumed by transport-independent adapters. */
@@ -220,14 +224,36 @@ export interface HostConnectionHandle {
   readonly rpc: HostConnectionRpc
   /** Exact Fetch routes for streaming or browser-native responses. */
   readonly fetch: HostConnectionFetch
-  /** The owner Peer shared by browser connections outside dynamically registered origins. */
+  /** Connection-owned Peer for trusted in-process callers, not network authentication. */
   readonly browserPeer: PeerScope
 
   /**
-   * Whether configuration or a live HTTPS proxy registration accepts an
-   * authority beyond loopback; the listener's bind address does not count.
+   * Whether this deployment accepts authorities beyond loopback: true when a
+   * validated `trustedHosts` entry names a non-loopback hostname, or when a
+   * live HTTPS proxy origin is registered for one.
    */
   readonly allowsRemoteAuthorities: boolean
+
+  /**
+   * Register an exact HTTPS origin served by a trusted TLS-terminating proxy.
+   * The proxy must preserve Host and serve only HTTPS for this authority; no
+   * forwarded header establishes trust. Matching requests use HTTPS-bound Secure
+   * cookies and still require authentication and a matching Origin when present.
+   * @param origin - canonical HTTPS origin, optionally with a final slash; no URL credentials, path, query, fragment, or wildcard.
+   * @param options - optional origin-owned browser authentication; managed origins reject global credentials.
+   * @returns calling-Context-owned disposer; overlapping registrations remain active
+   * until the last is released. Last release revokes dynamic trust immediately and
+   * awaits disposal of this origin's Peers, closing their sockets and aborting
+   * streams. Already-admitted unary calls retain request-level cancellation.
+   * @throws Error when the URL is invalid or Connection has been disposed.
+   */
+  registerTrustedOrigin(origin: string, options?: TrustedOriginOptions): () => Promise<void>
+
+  /** Migrate an already verified old browser credential for an origin-owned authenticator.
+   * @param request Trusted request; no migration is attempted for an unmatched or already accepted credential.
+   * @returns Clean redirect after durable migration, a refusal on revocation, or undefined to continue normally.
+   */
+  restoreBrowser?(request: BrowserRestoreRequest): Promise<Response | undefined>
 
   /**
    * Compose exact Fetch routes and the shared-channel RPC interceptor.
@@ -237,15 +263,7 @@ export interface HostConnectionHandle {
   createSharedFetchHandler(channel: '/api'): ConnectionFetchHandler
 
   /**
-   * Apply Connection's Host/Origin checks and browser authentication to
-   * another Web route.
-   * @param request - request headers from the HTTP or upgrade request.
-   * @returns rejection status, or undefined when the route may accept the request.
-   */
-  requestRejection(request: ConnectionTrustRequest): ConnectionRequestRejection
-
-  /**
-   * Admit an HTTP request against its signed browser or API credential and live Peer.
+   * Apply Host/Origin checks and admit the first live Peer returned by a registered credential verifier.
    * @param request - request headers from the HTTP or upgrade request.
    * @returns the credential's Peer, or the rejection status.
    */
@@ -253,57 +271,12 @@ export interface HostConnectionHandle {
 
   /**
    * Create an independent in-process Peer, disposed with the Context that read `ctx.connection`.
-   * @param options - fixed principal and optional interaction participation (default `answer`).
+   * @param options - fixed principal and interaction participation (default answer).
    * @returns a new Peer distinct from every other Peer.
    */
   createPeer(options: { readonly principal: Principal; readonly interactions?: 'answer' | 'none' }): PeerScope
 
-  /**
-   * Claim a physical socket for an API Peer; browser sockets share their owner Peer.
-   * @param request - authenticated upgrade request headers.
-   * @returns the Peer and idempotent release, or 409 for duplicate API ownership.
-   * The carrier releases on socket termination or failed upgrade; release removes
-   * API admission synchronously without cancelling independent HTTP calls.
-   */
-  admitConnection(request: ConnectionTrustRequest): ConnectionAdmission
 
-  /**
-   * Register an exact HTTPS origin served by a trusted TLS-terminating proxy.
-   * The proxy must preserve Host and serve only HTTPS for this authority; no
-   * forwarded header establishes trust. Matching requests use HTTPS-bound Secure
-   * cookies and still require authentication and a matching Origin when present.
-   * @param origin - canonical HTTPS origin, optionally with a final slash; no URL credentials, path, query, fragment, or wildcard.
-   * @param options - optional origin-owned browser authentication; managed origins reject global browser/API credentials.
-   * @returns calling-Context-owned disposer; overlapping registrations remain active
-   * until the last is released. Last release blocks subsequent admission and awaits
-   * disposal of this origin's browser and API Peers, closing their sockets and
-   * aborting streams. Already-admitted unary calls retain request-level cancellation.
-   * @throws Error when the URL is invalid or Connection has been disposed.
-   */
-  registerTrustedOrigin(origin: string, options?: TrustedOriginOptions): () => Promise<void>
-
-  /**
-   * Authenticate one frontend index request, owning a token redirect, 401, or 403.
-   * Cookies are `Secure` for native TLS or an explicitly registered HTTPS proxy
-   * origin, never because of an advertisement or forwarded header.
-   * @param request - root or configured-index HTTP request.
-   * @param response - response owned when the result is false.
-   * @returns true only when the frontend may serve index.html.
-   */
-  authorizeIndex(request: ConnectionIndexRequest, response: ConnectionIndexResponse): boolean
-
-  /** Migrate a verified legacy browser credential for an origin-owned authenticator, before reading its index.
-   * @param request Trusted index request; no migration is attempted for an unverified or already accepted credential.
-   * @returns Clean redirect after durable migration, a refusal on revocation, or undefined to continue normal authorization.
-   */
-  restoreBrowser?(request: ConnectionIndexRequest): Promise<Response | undefined>
-
-  /**
-   * Add the fresh process token to an ordinary Web application URL.
-   * @param baseUrl - clean application URL whose authority and mount are preserved.
-   * @returns tokenized URL for initial login; a mount proxy strips its prefix before {@link authorizeIndex}.
-   */
-  authenticatedUrl(baseUrl: string): string
 }
 
 /** Transport-independent Fetch handler used by HTTP and worker carriers. */

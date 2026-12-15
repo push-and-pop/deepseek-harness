@@ -13,6 +13,7 @@ const locales = [
 describe.each(locales)('preset display copy in %s', (_locale, bundle) => {
   it.each([
     ['standard', 'presetStandardName', 'presetStandardDescription'],
+    ['chat', 'presetChatName', 'presetChatDescription'],
     ['ptc', 'presetPtcName', 'presetPtcDescription'],
     ['minimal', 'presetMinimalName', 'presetMinimalDescription'],
     ['cordis', 'presetCordisName', 'presetCordisDescription'],

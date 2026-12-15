@@ -1,5 +1,7 @@
 /** Real Loader, frontend, carrier and authentication; only external boundaries are mocked. */
 import { afterEach, expect, it, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import { BrowserAuth } from '@deepseek-ai/dsh-host-authentication-token/src/browser-auth.ts'
 import type { TailscaleStatus } from '../src/types.ts'
 import { TailscaleLink } from '../src/link-access.ts'
 import { boot, privateRequest, readyDriver, startPrivate } from './loader.fixture.host.ts'
@@ -19,13 +21,22 @@ function pair(headers: { 'set-cookie'?: string[] | undefined }): string {
   if (value === undefined) throw new Error('fixture missing device cookie')
   return value
 }
+/** Process launch URL of one Host root, as its Token provider advertises it. */
+async function launchUrl(ctx: Context, base: string): Promise<string> {
+  return (await BrowserAuth.create(ctx[Context.root], ctx.credentials, 30)).authenticatedUrl(base)
+}
 async function legacyCookie(f: Awaited<ReturnType<typeof boot>>): Promise<string> {
-  const release = f.ctx.connection.registerTrustedOrigin(origin)
+  const auth = await BrowserAuth.create(f.ctx[Context.root], f.ctx.credentials, 30)
   let cookie: string | undefined
-  expect(f.ctx.connection.authorizeIndex({ method: 'GET', url: f.ctx.connection.authenticatedUrl(origin), headers: { host: new URL(origin).host } }, {
-    writeHead(status, headers) { expect(status).toBe(303); cookie = headers?.['set-cookie']?.split(';')[0] }, end() {},
+  expect(auth.authorizeIndex({
+    method: 'GET', url: auth.authenticatedUrl(origin), headers: { host: new URL(origin).host },
+  }, {
+    writeHead(status, headers) {
+      expect(status).toBe(303)
+      cookie = (Array.isArray(headers?.['set-cookie']) ? headers['set-cookie'][0] : headers?.['set-cookie'])?.split(';')[0]
+    },
+    end() {},
   })).toBe(false)
-  await release()
   if (cookie === undefined) throw new Error('fixture missing legacy cookie')
   return cookie
 }
@@ -71,11 +82,11 @@ it('restores authorized devices and remote access after restart, while QR refres
   const rotated = await manage(first, 'rotate')
   expect(rotated.url).not.toBe(link)
   expect(rotated.devices).toHaveLength(1)
-  const launch = first.ctx.connection.authenticatedUrl(origin)
+  const launch = await launchUrl(first.ctx, origin)
   await first.close()
   const second = await boot(first.records, readyDriver())
   expect(await manage(second, 'status')).toMatchObject({ state: 'running', autoStart: true })
-  expect(second.ctx.connection.authenticatedUrl(origin)).not.toBe(launch)
+  expect(await launchUrl(second.ctx, origin)).not.toBe(launch)
   expect((await privateRequest(second.base, `${origin}/`, { cookie })).status).toBe(200)
   expect((await privateRequest(second.base, `${origin}/api/phone-probe`, { cookie })).status).toBe(200)
   expect((await privateRequest(second.base, `${origin}/`)).status).toBe(401)

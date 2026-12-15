@@ -2,6 +2,7 @@
 import { Buffer } from 'node:buffer'
 import z from '@deepseek-ai/schemastery'
 import { scopeChainOf } from '@deepseek-ai/dsh-scope'
+import { projectToolSchema } from '@deepseek-ai/dsh-tools'
 import { integerAtLeast, namespaceOf, partitionWireTools, summarizeInactive } from './paging.mjs'
 
 /** Cordis plugin identity and durable message source. */
@@ -309,6 +310,11 @@ export function apply(ctx, config = {}) {
   let dirty = false
   let disposing = false
 
+  // The catalog describes the capability surface a model can reach — directly under a
+  // native root, through programs under a PTC root — so it reads the pre-root list.
+  // `toolStep.declarations` is the wire alone: `[run_code]` under PTC.
+  const surfaceOf = (agent, _context) => ctx.tools.capabilities(agent).map(tool => projectToolSchema(tool, true))
+
   const replaceMask = (agent, full, active, deferred) => {
     const previous = paging.get(agent)
     const effective = active.filter(namespace => !deferred.includes(namespace))
@@ -324,13 +330,13 @@ export function apply(ctx, config = {}) {
   const sync = (agent) => {
     const previous = paging.get(agent)
     const parent = scopeChainOf(agent)[1]
-    const inherited = new Map(ctx.tools.definitions(parent).map(tool => [tool.name, tool]))
-    for (const tool of ctx.tools.definitions(agent)) {
+    const inherited = new Map(ctx.tools.capabilities(parent).map(tool => [tool.name, tool]))
+    for (const tool of ctx.tools.capabilities(agent)) {
       if (namespaceOf(tool.name, patterns) !== undefined && inherited.get(tool.name) !== tool) {
         throw new CatalogPagingError(`cannot page Agent-local tool "${tool.name}"; move matching registrations to the Host or preset scope`)
       }
     }
-    const full = ctx.tools.schemas(parent)
+    const full = ctx.tools.capabilities(parent).map(tool => projectToolSchema(tool, true))
     // Tool changes must not advance activation or undo budget exclusions mid-step.
     const active = previous.active ?? ctx.liangshenState.paging(agent.session).active
     const deferred = previous.active === undefined ? [] : previous.deferred
@@ -411,7 +417,7 @@ export function apply(ctx, config = {}) {
     if (!paging.has(agent)) track(agent)
     const pagingError = pagingErrors.get(agent)
     if (pagingError !== undefined) throw pagingError
-    const before = ctx.tools.schemas(agent, context.toolSet)
+    const before = surfaceOf(agent, context)
     const initial = measureSurface(before)
     if (budgetMode === 'enforce' && initial.estimatedTokens > budget) {
       const resident = before.filter(tool => namespaceOf(tool.name, patterns) === undefined)
@@ -432,7 +438,7 @@ export function apply(ctx, config = {}) {
       if (dirty) refresh()
     }
     const assembled = await next()
-    const surface = ctx.tools.schemas(agent, context.toolSet)
+    const surface = surfaceOf(agent, context)
     const observation = {
       kind: 'serialized-capability-schemas', budgetMode, maxResidentTokens: budget,
       before: initial, admitted: measureSurface(surface), deferredNamespaces: paging.get(agent).deferred,

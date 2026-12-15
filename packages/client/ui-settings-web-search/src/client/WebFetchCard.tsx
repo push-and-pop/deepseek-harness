@@ -3,9 +3,10 @@
  * requests carry. The provider keeps no credentials, so this is the one field.
  */
 
+import { useCallback } from 'react'
 import type {} from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
-import { SettingsForm, SettingsValueField } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import { SettingsForm, SettingsValueField } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { formLabels } from './locales.ts'
 import type { WebFetchCardFace } from './web-fetch-card-controller.ts'
 
@@ -23,6 +24,9 @@ export type WebFetchCardProps =
 export function WebFetchCard(props: WebFetchCardProps) {
   const { t } = props
   const state = props.useWebFetchCard(snapshot => snapshot)
+  const { edit, resetField } = props
+  const onEdit = useCallback((text: string) => { edit('userAgent', text) }, [edit])
+  const onReset = useCallback(() => { resetField('userAgent') }, [resetField])
   if (props.view === 'summary') return t('fetchDescription')
   return (
     <SettingsForm labels={formLabels(t)} state={state} onSave={props.save} onDiscard={props.discard}>
@@ -35,8 +39,8 @@ export function WebFetchCard(props: WebFetchCardProps) {
         invalidLabel={t('invalidNumber')}
         disabled={!state.writable}
         {...state.userAgent}
-        onEdit={(text) => { props.edit('userAgent', text) }}
-        onReset={() => { props.resetField('userAgent') }}
+        onEdit={onEdit}
+        onReset={onReset}
       />
     </SettingsForm>
   )

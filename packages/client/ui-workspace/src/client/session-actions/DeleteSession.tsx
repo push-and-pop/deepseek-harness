@@ -1,7 +1,7 @@
 /** Permanent Session deletion: menu request followed by an explicit confirmation. */
-import { useRef, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import type { WorkspaceSessionDeleteError } from '@deepseek-ai/dsh-api-workspace-controller/client'
-import { Button, IconTrashOutlineRegular, MenuItemButton, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, IconTrashOutlineRegular, MenuItemButton, Modal } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {
   DeleteSessionInjected, SessionDeleteConfirmInjected, SessionDeleteConfirmProps, SessionDeleteTarget, SessionMenuItemProps,
 } from '../contract/slots.ts'
@@ -16,12 +16,14 @@ export function DeleteSessionMenuItem({
   sessionId, displayTitle, useMenuOpenState, useSessionAccess, requestSessionDelete, t,
 }: SessionMenuItemProps<DeleteSessionInjected>) {
   const [, setMenuOpen] = useMenuOpenState()
-  if (!useSessionAccess(sessionId, 'workspace/deleteSession')) return null
+  const allowed = useSessionAccess(sessionId, 'workspace/deleteSession')
+  const openConfirm = useCallback(() => {
+    setMenuOpen(false)
+    requestSessionDelete(sessionId, displayTitle)
+  }, [displayTitle, requestSessionDelete, sessionId, setMenuOpen])
+  if (!allowed) return null
   return (
-    <MenuItemButton danger icon={<IconTrashOutlineRegular size={14} />} onSelect={() => {
-      setMenuOpen(false)
-      requestSessionDelete(sessionId, displayTitle)
-    }}>
+    <MenuItemButton danger icon={<IconTrashOutlineRegular size={14} />} onSelect={openConfirm}>
       {t('menu.deleteSession')}
     </MenuItemButton>
   )
@@ -66,10 +68,10 @@ function DeleteConfirmForm({ request, deleteSession, onSettle, t }: {
   const inFlight = useRef(false)
   const [deleting, setDeleting] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const close = () => {
+  const close = useCallback(() => {
     if (!inFlight.current) onSettle()
-  }
-  const confirm = async () => {
+  }, [onSettle])
+  const confirm = useCallback(async () => {
     if (inFlight.current) return
     inFlight.current = true
     setDeleting(true)
@@ -84,7 +86,8 @@ function DeleteConfirmForm({ request, deleteSession, onSettle, t }: {
     }
     inFlight.current = false
     onSettle()
-  }
+  }, [deleteSession, onSettle, request.sessionId, t])
+  const submit = useCallback(() => { void confirm() }, [confirm])
   return (
     <Modal
       open
@@ -95,7 +98,7 @@ function DeleteConfirmForm({ request, deleteSession, onSettle, t }: {
       footer={(
         <>
           <Button variant="outline" data-modal-autofocus disabled={deleting} onClick={close}>{t('cancel')}</Button>
-          <Button variant="outline" className={css.deleteAction} disabled={deleting} onClick={() => { void confirm() }}>
+          <Button variant="outline" className={css.deleteAction} disabled={deleting} onClick={submit}>
             {t('delete.session.action')}
           </Button>
         </>

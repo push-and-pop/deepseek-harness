@@ -2,16 +2,19 @@
 import { runInNewContext } from 'node:vm'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
-import { provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createDetachedSession, createLiveSession, MemorySessionDataService, provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createAssistantMessage, createUserMessage, createToolResultMessage, ToolCallId, type ToolSchema } from '@deepseek-ai/dsh-llm'
 import { PtcRuntime, type PtcJsonValue, type PtcRunRequest, type PtcRunResult, type PtcRunSpec } from '@deepseek-ai/dsh-ptc-runtime'
-import { createScope, scopeTarget, type Scope } from '@deepseek-ai/dsh-scope'
-import SessionStore, { Session, SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { createScope, scopeTarget, type Scope, type ScopeKey } from '@deepseek-ai/dsh-scope'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import { Session, type SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import Tools, { defineTool, type ResolvedToolSet } from '@deepseek-ai/dsh-tools'
-import * as NativeExecutor from '@deepseek-ai/dsh-tool-executor-native'
-import * as PtcExecutor from '@deepseek-ai/dsh-tool-executor-ptc'
+import Tools, { defineTool, projectToolSchema } from '@deepseek-ai/dsh-tools'
+import * as NativeExecutor from '@deepseek-ai/dsh-tool-registry-native'
+import * as PtcExecutor from '@deepseek-ai/dsh-tool-registry-ptc'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import { expect, it, onTestFinished, vi } from 'vitest'
 
 interface PresetPlugin {
@@ -34,6 +37,9 @@ interface PagingModule {
 }
 
 // The JavaScript plugins have no TS entrypoint; assertions describe the imported test collaborators.
+/** Whether the paging mask leaves one capability visible under either root presentation. */
+const defined = (harness: { ctx: Context }, name: string, owner: ScopeKey) =>
+  harness.ctx.tools.capabilities(owner).some(tool => tool.name === name) ? {} : undefined
 const catalog = await import(new URL('../presets/liangshen/tool-catalog.mjs', import.meta.url).href) as PresetPlugin & {
   measureSurface(schemas: object[]): SurfaceMeasurement
   estimateSurfaceTokens(schemas: ToolSchema[]): number
@@ -57,9 +63,9 @@ class TestRuntime extends PtcRuntime {
       const value = await (runInNewContext(`(async () => { ${request.program}\n})()`, {
         tools: request.bindings.find(binding => binding.global === 'tools')!.functions,
       }) as Promise<PtcJsonValue>)
-      return { logs: [], ...value === undefined ? {} : { value } }
+      return { output: [], ...value === undefined ? {} : { value } }
     } catch (error) {
-      return { logs: [], error: { kind: 'exception', message: String(error) } }
+      return { output: [], error: { kind: 'exception', message: String(error) } }
     }
   }
 }
@@ -78,6 +84,7 @@ async function setup(mode: 'native' | 'ptc' = 'native', options: SetupOptions = 
   onTestFinished(() => ctx.fiber.dispose())
   provideWorkingDirectoryFixture(ctx)
   await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(Tools)
@@ -86,18 +93,17 @@ async function setup(mode: 'native' | 'ptc' = 'native', options: SetupOptions = 
     await ctx.plugin(TestRuntime)
     await ctx.plugin(PtcExecutor)
   } else await ctx.plugin(NativeExecutor)
-  const register = (name: string, enabled?: () => boolean, fail = false) => ctx.tools.register(defineTool({
-    name, description: `Inspect ${name}.${'x'.repeat(options.descriptionSize ?? 0)}`, parameters: {},
+  const register = (name: string, fail = false) => ctx.tools.register(defineTool({
+    name, description: `Inspect ${name}.`, parameters: {},
     output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
     execute: async () => { if (fail) throw new Error('inspection failed'); return 'done' },
-  }), enabled === undefined ? {} : { when: enabled })
+  }))
   register('read')
   register('mcp__alpha__inspect')
   register('mcp__beta__inspect')
-  let conditional = false
-  register('conditional', () => conditional)
+  register('conditional')
   await ctx.plugin(activation)
-  const budget = typeof options.budget === 'function' ? options.budget(ctx.tools.schemas()) : options.budget
+  const budget = typeof options.budget === 'function' ? options.budget(ctx.tools.capabilities().map(tool => projectToolSchema(tool, true))) : options.budget
   const catalogConfig = {
     ...budget === undefined ? {} : { maxResidentTokens: budget },
     ...options.budgetMode === undefined ? {} : { budgetMode: options.budgetMode },
@@ -106,9 +112,9 @@ async function setup(mode: 'native' | 'ptc' = 'native', options: SetupOptions = 
   await fiber
   let ordinal = 0
   const mint = async (seed?: SessionEvent[]) => {
-    const id = SessionId(`catalog-agent-${++ordinal}`)
-    const session = ctx.sessions.create(id, seed === undefined ? undefined : { seed })
-    const agent = { id, session } as Agent
+    const id = brandString<SessionId>(`catalog-agent-${++ordinal}`)
+    const session = await createLiveSession(ctx, seed === undefined ? { id } : { id, seed })
+    const agent = { id, session } as unknown as Agent
     let scope!: Scope
     await ctx.plugin(Object.assign((inner: Context) => { scope = createScope(inner, agent) }, { inject: ['tools', 'systemPrompt'] }))
     Object.assign(agent, { ctx: scope.ctx })
@@ -116,11 +122,12 @@ async function setup(mode: 'native' | 'ptc' = 'native', options: SetupOptions = 
     return agent
   }
   const agent = await mint(options.seed)
+  // `when` gave way to an Agent-scope restriction: the tool exists, but this Agent cannot see it yet.
+  let liftConditional = agent.ctx.tools.restrict({ deny: ['conditional'] })
   const assemble = async (owner = agent) => {
-    const toolSet = await ctx.tools.resolve({ agent: owner, modelSelection: selection, signal })
-    onTestFinished(() => { toolSet.dispose() })
-    const assembly = await ctx.systemPrompt.assemble({ scope: owner, toolSet })
-    return { toolSet, assembly }
+    const toolStep = ToolStep.capture(ctx.tools, owner)
+    const assembly = await ctx.systemPrompt.assemble({ scope: owner, toolStep })
+    return { toolStep, assembly }
   }
   const inject = (owner = agent) => ctx.waterfall(scopeTarget(owner, owner), 'agent/pre-step', {
     agent: owner, messages: [], turn: 1, step: 1, signal, modelSelection: selection,
@@ -131,8 +138,11 @@ async function setup(mode: 'native' | 'ptc' = 'native', options: SetupOptions = 
     return decision.messages.flatMap(message => message.content.flatMap(block => block.type === 'text' ? [block.text] : [])).join('\n')
   }
   let callOrdinal = 0
-  const execute = async (name: string, args: Record<string, string> = {}, owner = agent, admitted?: ResolvedToolSet) => {
-    const toolSet = admitted ?? (await assemble(owner)).toolSet
+  // `settle: false` leaves the step open, which is where a request waits: the admission an
+  // activation asks for is the one after the step it was issued from.
+  let pendingStep: { owner: Agent; step: number } | undefined
+  const execute = async (name: string, args: Record<string, string> = {}, owner = agent, admitted?: ToolStep, settle = true) => {
+    const toolStep = admitted ?? (await assemble(owner)).toolStep
     owner.session.append('step/start', { turn: 1, step: callOrdinal + 1 })
     const batch = await ctx.tools.execute({
       calls: [{
@@ -140,15 +150,21 @@ async function setup(mode: 'native' | 'ptc' = 'native', options: SetupOptions = 
         arguments: JSON.stringify(mode === 'ptc'
           ? { code: `return await tools[${JSON.stringify(name)}](${JSON.stringify(args)})`, description: 'Exercise the actual generated SDK binding' }
           : args),
-      }], agent: owner, toolSet, signal, log: { turn: 1, step: callOrdinal },
+      }], agent: owner, toolStep, signal, log: { turn: 1, step: callOrdinal },
     })
-    owner.session.append('step/end', { turn: 1, step: callOrdinal })
+    if (settle) owner.session.append('step/end', { turn: 1, step: callOrdinal })
+    else pendingStep = { owner, step: callOrdinal }
     return batch.results[0]!.result
   }
+  const settle = () => {
+    if (pendingStep === undefined) return
+    pendingStep.owner.session.append('step/end', { turn: 1, step: pendingStep.step })
+    pendingStep = undefined
+  }
   return {
-    ctx, agent, register, mint, assemble, inject, text, execute,
+    ctx, agent, register, mint, assemble, inject, text, execute, settle,
     activate: (namespace: string, owner = agent) => execute('tool_activate', { namespace }, owner),
-    enable: () => { conditional = true },
+    enable: () => { liftConditional(); liftConditional = () => {} },
     disposeCatalog: () => fiber.dispose(),
     remountCatalog: async () => { fiber = ctx.plugin(catalog, catalogConfig); await fiber },
   }
@@ -156,9 +172,9 @@ async function setup(mode: 'native' | 'ptc' = 'native', options: SetupOptions = 
 
 it.each(['native', 'ptc'] as const)('pages the first %s request before SDK rendering and preserves conditional admission', async (mode) => {
   const h = await setup(mode)
-  const { assembly, toolSet } = await h.assemble()
-  expect(h.ctx.tools.get('mcp__alpha__inspect', h.agent, toolSet)).toBeUndefined()
-  expect(h.ctx.tools.schemas(h.agent, toolSet).map(tool => tool.name)).toEqual(['read', 'tool_activate'])
+  const { assembly } = await h.assemble()
+  expect(defined(h, 'mcp__alpha__inspect', h.agent)).toBeUndefined()
+  expect(h.ctx.tools.capabilities(h.agent).map(tool => projectToolSchema(tool, true)).map(tool => tool.name)).toEqual(['read', 'tool_activate'])
   const text = await h.text()
   expect(text).toContain('`read(')
   expect(text).toContain('`alpha` (1 tool')
@@ -178,18 +194,20 @@ it.each(['native', 'ptc'] as const)('pages the first %s request before SDK rende
 
 it.each(['native', 'ptc'] as const)('activates through the real %s executor only for the next admission and rejects failures', async (mode) => {
   const h = await setup(mode)
-  const first = await h.assemble()
-  expect((await h.execute('tool_activate', { namespace: 'alpha' }, h.agent, first.toolSet)).isError).toBe(false)
-  expect(h.ctx.tools.get('mcp__alpha__inspect', h.agent, first.toolSet)).toBeUndefined()
-  const second = await h.assemble()
-  expect(h.ctx.tools.get('mcp__alpha__inspect', h.agent, second.toolSet)).toBeDefined()
+  await h.assemble()
+  // Issued mid-step: the request must not reach the step it was issued from.
+  expect((await h.execute('tool_activate', { namespace: 'alpha' }, h.agent, undefined, false)).isError).toBe(false)
+  expect(defined(h, 'mcp__alpha__inspect', h.agent)).toBeUndefined()
+  h.settle()
+  await h.assemble()
+  expect(defined(h, 'mcp__alpha__inspect', h.agent)).toBeDefined()
   expect(await h.text()).toContain('namespace `alpha` (activated)')
   expect((await h.activate('missing')).isError).toBe(true)
-  expect(h.ctx.tools.get('mcp__alpha__inspect', h.agent, (await h.assemble()).toolSet)).toBeDefined()
+  expect(defined(h, 'mcp__alpha__inspect', h.agent)).toBeDefined()
   expect((await h.activate('beta')).isError).toBe(false)
-  const third = await h.assemble()
-  expect(h.ctx.tools.get('mcp__alpha__inspect', h.agent, third.toolSet)).toBeUndefined()
-  expect(h.ctx.tools.get('mcp__beta__inspect', h.agent, third.toolSet)).toBeDefined()
+  await h.assemble()
+  expect(defined(h, 'mcp__alpha__inspect', h.agent)).toBeUndefined()
+  expect(defined(h, 'mcp__beta__inspect', h.agent)).toBeDefined()
   if (mode === 'ptc') {
     const events = h.agent.session.snapshotEvents()
     expect(events.some(event => event.type === 'tool/call' && event.data.name === 'tool_activate')).toBe(false)
@@ -200,21 +218,21 @@ it.each(['native', 'ptc'] as const)('activates through the real %s executor only
 it.each(['native', 'ptc'] as const)('uses successful %s settlements for LRU, supports refresh, and restores without runtime effects', async (mode) => {
   const h = await setup(mode, { capacity: 2 })
   h.register('mcp__gamma__inspect')
-  h.register('mcp__alpha__fail', undefined, true)
+  h.register('mcp__alpha__fail', true)
   await h.activate('alpha')
   await h.activate('beta')
   expect((await h.execute('mcp__alpha__fail')).isError).toBe(true)
   await h.activate('gamma')
-  expect(h.ctx.tools.get('mcp__alpha__inspect', h.agent)).toBeUndefined()
+  expect(defined(h, 'mcp__alpha__inspect', h.agent)).toBeUndefined()
   await h.activate('alpha')
   expect((await h.execute('mcp__gamma__inspect')).isError).toBe(false)
   expect((await h.activate('alpha')).isError).toBe(false)
   await h.activate('beta')
-  expect(h.ctx.tools.get('mcp__alpha__inspect', h.agent)).toBeDefined()
-  expect(h.ctx.tools.get('mcp__gamma__inspect', h.agent)).toBeUndefined()
+  expect(defined(h, 'mcp__alpha__inspect', h.agent)).toBeDefined()
+  expect(defined(h, 'mcp__gamma__inspect', h.agent)).toBeUndefined()
   const restored = await setup(mode, { capacity: 2, seed: [...h.agent.session.snapshotEvents()] })
-  expect(restored.ctx.tools.get('mcp__alpha__inspect', restored.agent)).toBeDefined()
-  expect(restored.ctx.tools.get('mcp__beta__inspect', restored.agent)).toBeDefined()
+  expect(defined(restored, 'mcp__alpha__inspect', restored.agent)).toBeDefined()
+  expect(defined(restored, 'mcp__beta__inspect', restored.agent)).toBeDefined()
   expect(restored.agent.session.snapshotEvents().filter(event => event.type.startsWith('tool/')))
     .toEqual(h.agent.session.snapshotEvents().filter(event => event.type.startsWith('tool/')))
 })
@@ -235,8 +253,8 @@ it('keeps Agent activation independent and never rescans Session history for liv
   vi.spyOn(h.agent.session, 'snapshotEvents').mockImplementation(() => { throw new Error('unexpected history scan') })
   vi.spyOn(h.agent.session, 'deriveMessages').mockImplementation(() => { throw new Error('unexpected history scan') })
   expect((await h.activate('alpha')).isError).toBe(false)
-  expect(h.ctx.tools.get('mcp__alpha__inspect', h.agent)).toBeDefined()
-  expect(h.ctx.tools.get('mcp__alpha__inspect', other)).toBeUndefined()
+  expect(defined(h, 'mcp__alpha__inspect', h.agent)).toBeDefined()
+  expect(defined(h, 'mcp__alpha__inspect', other)).toBeUndefined()
   await h.assemble()
   expect(await h.text()).toContain('namespace `alpha` (activated)')
 })
@@ -245,6 +263,7 @@ it('isolates canonical paging options across two preset scopes sharing the Host 
   const ctx = new Context()
   onTestFinished(() => ctx.fiber.dispose())
   await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(Tools)
@@ -266,10 +285,10 @@ it('isolates canonical paging options across two preset scopes sharing the Host 
       await isolated.plugin(state, { maxActiveNamespaces: capacity })
       await isolated.plugin(activation)
       await isolated.plugin(catalog)
-      const id = SessionId(`isolated-${++nextId}`)
+      const id = brandString<SessionId>(`isolated-${++nextId}`)
       agent = { id } as Agent
       const scope = createScope(isolated, agent, { parent: key })
-      Object.assign(agent, { ctx: scope.ctx, session: scope.ctx.sessions.create(id) })
+      Object.assign(agent, { ctx: scope.ctx, session: await createLiveSession(scope.ctx, { id }) })
       await ctx.serial(scopeTarget(agent, agent), 'agent/created', { agent, source: 'startup' })
     }, { inject: ['tools', 'systemPrompt', 'sessions'] }))
     return agent
@@ -279,33 +298,32 @@ it('isolates canonical paging options across two preset scopes sharing the Host 
   let ordinal = 0
   for (const agent of [first, second]) {
     for (const namespace of ['alpha', 'beta']) {
-      const toolSet = await ctx.tools.resolve({ agent, modelSelection: selection, signal })
+      const toolStep = ToolStep.capture(ctx.tools, agent)
       const result = await ctx.tools.execute({
         calls: [{ type: 'tool-call', id: ToolCallId(`scope-${++ordinal}`), name: 'tool_activate', arguments: JSON.stringify({ namespace }) }],
-        agent, toolSet, signal, log: { turn: 1, step: ordinal },
+        agent, toolStep, signal, log: { turn: 1, step: ordinal },
       })
-      toolSet.dispose()
       agent.session.append('step/end', { turn: 1, step: ordinal })
       expect(result.results[0]!.result.isError).toBe(false)
     }
   }
-  expect(ctx.tools.get('mcp__alpha__inspect', first)).toBeUndefined()
-  expect(ctx.tools.get('mcp__alpha__inspect', second)).toBeDefined()
-  expect(ctx.tools.get('mcp__beta__inspect', first)).toBeDefined()
-  expect(ctx.tools.get('mcp__beta__inspect', second)).toBeDefined()
+  expect(defined({ ctx }, 'mcp__alpha__inspect', first)).toBeUndefined()
+  expect(defined({ ctx }, 'mcp__alpha__inspect', second)).toBeDefined()
+  expect(defined({ ctx }, 'mcp__beta__inspect', first)).toBeDefined()
+  expect(defined({ ctx }, 'mcp__beta__inspect', second)).toBeDefined()
 })
 
 it.each(['native', 'ptc'] as const)('immediately pages late %s registrations and replacements without an inbox event', async (mode) => {
   const h = await setup(mode)
   const remove = h.register('mcp__gamma__inspect')
-  const late = await h.assemble()
-  expect(h.ctx.tools.get('mcp__gamma__inspect', h.agent, late.toolSet)).toBeUndefined()
+  await h.assemble()
+  expect(defined(h, 'mcp__gamma__inspect', h.agent)).toBeUndefined()
   expect(await h.text()).toContain('`gamma` (1 tool')
   remove()
   expect(await h.text()).toContain('`gamma`') // No new assembly has occurred yet.
   h.register('mcp__gamma__replacement')
-  const replacement = await h.assemble()
-  expect(h.ctx.tools.get('mcp__gamma__replacement', h.agent, replacement.toolSet)).toBeUndefined()
+  await h.assemble()
+  expect(defined(h, 'mcp__gamma__replacement', h.agent)).toBeUndefined()
   expect(await h.text()).toContain('mcp__gamma__replacement')
 })
 
@@ -314,16 +332,16 @@ it('keeps other restrictions throughout paging updates and releases only its own
   const stopPolicy = h.agent.ctx.tools.restrict({ deny: ['mcp__alpha__inspect'] })
   const visibleDuringChanges: string[][] = []
   const stopObserve = h.ctx.on('tools/change', () => {
-    visibleDuringChanges.push(h.ctx.tools.schemas(h.agent).map(tool => tool.name))
+    visibleDuringChanges.push(h.ctx.tools.capabilities(h.agent).map(tool => projectToolSchema(tool, true)).map(tool => tool.name))
   })
   await h.activate('beta')
   h.register('mcp__gamma__inspect')
   expect(visibleDuringChanges.every(names => !names.includes('mcp__alpha__inspect') && !names.includes('mcp__gamma__inspect'))).toBe(true)
-  expect(h.ctx.tools.get('mcp__gamma__inspect', h.agent)).toBeUndefined()
+  expect(defined(h, 'mcp__gamma__inspect', h.agent)).toBeUndefined()
   stopObserve()
   await h.disposeCatalog()
-  expect(h.ctx.tools.get('mcp__alpha__inspect', h.agent)).toBeUndefined()
-  expect(h.ctx.tools.get('mcp__gamma__inspect', h.agent)).toBeDefined()
+  expect(defined(h, 'mcp__alpha__inspect', h.agent)).toBeUndefined()
+  expect(defined(h, 'mcp__gamma__inspect', h.agent)).toBeDefined()
   stopPolicy()
 })
 
@@ -331,11 +349,11 @@ it('reapplies paging on the first assembly after catalog hot reload', async () =
   const h = await setup('ptc')
   await h.activate('alpha')
   await h.disposeCatalog()
-  expect(h.ctx.tools.get('mcp__beta__inspect', h.agent)).toBeDefined()
+  expect(defined(h, 'mcp__beta__inspect', h.agent)).toBeDefined()
   await h.remountCatalog()
-  const next = await h.assemble()
-  expect(h.ctx.tools.get('mcp__alpha__inspect', h.agent, next.toolSet)).toBeDefined()
-  expect(h.ctx.tools.get('mcp__beta__inspect', h.agent, next.toolSet)).toBeUndefined()
+  await h.assemble()
+  expect(defined(h, 'mcp__alpha__inspect', h.agent)).toBeDefined()
+  expect(defined(h, 'mcp__beta__inspect', h.agent)).toBeUndefined()
 })
 
 it('blocks preparation for unpageable Agent-local registrations and recovers after removal', async () => {
@@ -346,7 +364,7 @@ it('blocks preparation for unpageable Agent-local registrations and recovers aft
     execute: async () => 'done',
   }))
   await expect(h.assemble()).rejects.toMatchObject({ code: 'LIANGSHEN_PAGING_FAILED' })
-  expect(h.ctx.tools.get('mcp__beta__inspect', h.agent)).toBeUndefined()
+  expect(defined(h, 'mcp__beta__inspect', h.agent)).toBeUndefined()
   stop()
   await expect(h.assemble()).resolves.toBeDefined()
 })
@@ -392,7 +410,7 @@ it('reports durable provider usage for owned requests without estimating or read
 it('does not invent absent usage or report usage from sessions outside the preset', async () => {
   const h = await setup()
   const debug = vi.spyOn(h.ctx.logger, 'debug')
-  const foreign = h.ctx.sessions.create(SessionId('other-preset-session'))
+  const foreign = await createLiveSession(h.ctx, { id: brandString<SessionId>('other-preset-session') })
   const message = createAssistantMessage({ content: [], source: { provider: 'test-provider', model: 'test-model' } })
   h.agent.session.append('assistant/message', { turn: 1, step: 1, stream: [], message }, { surfaceOp: 'append' })
   foreign.append('assistant/message', {
@@ -405,8 +423,8 @@ it('warns without withholding admitted tools by default and reports the measured
   const h = await setup('ptc', { budget: 1 })
   const warning = vi.spyOn(h.ctx.logger, 'warn')
   await h.activate('alpha')
-  const admitted = await h.assemble()
-  expect(h.ctx.tools.get('mcp__alpha__inspect', h.agent, admitted.toolSet)).toBeDefined()
+  await h.assemble()
+  expect(defined(h, 'mcp__alpha__inspect', h.agent)).toBeDefined()
   expect(warning).toHaveBeenCalledWith(expect.stringContaining('"kind":"serialized-capability-schemas"'))
   expect(warning).toHaveBeenCalledWith(expect.stringContaining('"budgetMode":"warn"'))
   expect(warning).toHaveBeenCalledWith(expect.stringContaining('generated SDK'))
@@ -419,16 +437,16 @@ it.each(['native', 'ptc'] as const)('enforces the %s estimate with whole-namespa
   })
   await h.activate('alpha')
   await h.activate('beta')
-  const admitted = await h.assemble()
-  expect(h.ctx.tools.get('mcp__alpha__inspect', h.agent, admitted.toolSet)).toBeUndefined()
-  expect(h.ctx.tools.get('mcp__beta__inspect', h.agent, admitted.toolSet)).toBeDefined()
-  const residentNames = h.ctx.tools.schemas(h.agent, admitted.toolSet).filter(tool => !tool.name.startsWith('mcp__')).map(tool => tool.name)
+  await h.assemble()
+  expect(defined(h, 'mcp__alpha__inspect', h.agent)).toBeUndefined()
+  expect(defined(h, 'mcp__beta__inspect', h.agent)).toBeDefined()
+  const residentNames = h.ctx.tools.capabilities(h.agent).map(tool => projectToolSchema(tool, true)).filter(tool => !tool.name.startsWith('mcp__')).map(tool => tool.name)
   expect(residentNames).toEqual(['read', 'tool_activate'])
   // Re-activating a requested-but-budget-deferred namespace must refresh its LRU.
   expect((await h.activate('alpha')).isError).toBe(false)
-  const retried = await h.assemble()
-  expect(h.ctx.tools.get('mcp__alpha__inspect', h.agent, retried.toolSet)).toBeDefined()
-  expect(h.ctx.tools.get('mcp__beta__inspect', h.agent, retried.toolSet)).toBeUndefined()
+  await h.assemble()
+  expect(defined(h, 'mcp__alpha__inspect', h.agent)).toBeDefined()
+  expect(defined(h, 'mcp__beta__inspect', h.agent)).toBeUndefined()
 })
 
 it('defers every tool of a namespace that cannot fit as a whole and keeps transient exclusions on registry changes', async () => {
@@ -438,28 +456,36 @@ it('defers every tool of a namespace that cannot fit as a whole and keeps transi
   })
   h.register('mcp__alpha__second')
   const activation = await h.activate('alpha')
+  // Under a PTC root the request settles as the program entry, whose result carries the
+  // program's own value rather than a binding's rendered content.
   expect(activation.isError).toBe(false)
-  expect(activation.content[0]?.type).toBe('text')
-  const firstBlock = activation.content[0]
-  if (firstBlock?.type !== 'text') throw new Error('expected activation text')
-  expect(firstBlock.text).toContain('requested')
-  const admitted = await h.assemble()
-  expect(h.ctx.tools.get('mcp__alpha__inspect', h.agent, admitted.toolSet)).toBeUndefined()
-  expect(h.ctx.tools.get('mcp__alpha__second', h.agent, admitted.toolSet)).toBeUndefined()
+  await h.assemble()
+  expect(defined(h, 'mcp__alpha__inspect', h.agent)).toBeUndefined()
+  expect(defined(h, 'mcp__alpha__second', h.agent)).toBeUndefined()
   h.register('mcp__gamma__inspect')
-  expect(h.ctx.tools.get('mcp__alpha__inspect', h.agent, admitted.toolSet)).toBeUndefined()
-  expect(h.ctx.tools.get('tool_activate', h.agent, admitted.toolSet)).toBeDefined()
+  expect(defined(h, 'mcp__alpha__inspect', h.agent)).toBeUndefined()
+  expect(defined(h, 'tool_activate', h.agent)).toBeDefined()
 })
 
 it('fails request preparation when resident schemas alone exceed an enforced budget without hiding residents', async () => {
   const h = await setup('ptc', { budgetMode: 'enforce', budget: 1 })
+  h.enable()
   await expect(h.assemble()).rejects.toMatchObject({ code: 'LIANGSHEN_RESIDENT_BUDGET_EXCEEDED' })
-  expect(h.ctx.tools.schemas(h.agent).map(tool => tool.name)).toEqual(['read', 'conditional', 'tool_activate'])
+  expect(h.ctx.tools.capabilities(h.agent).map(tool => projectToolSchema(tool, true)).map(tool => tool.name)).toEqual(['read', 'conditional', 'tool_activate'])
 })
 
+/** Mount the in-memory provider a detached replay Session needs, and hand back that Session. */
+async function replaySession(): Promise<Session> {
+  const ctx = new Context()
+  onTestFinished(() => ctx.fiber.dispose())
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionDataService)
+  return await createDetachedSession(ctx, { id: brandString<SessionId>('paging-replay') })
+}
+
 /** Compatibility replay exercises the same settlement normalizer and reducer as the projection. */
-function replayFixture() {
-  const session = Session.create(SessionId('paging-replay'))
+async function replayFixture() {
+  const session = await replaySession()
   let ordinal = 0
   const call = (name: string, args: Record<string, string> = {}) => {
     const callId = ToolCallId(`paging-${++ordinal}`)
@@ -473,8 +499,8 @@ function replayFixture() {
   return { session, call, settle, activate, replay: (capacity = 2) => paging.replayActivations(session.snapshotEvents(), capacity) }
 }
 
-it('replays only matched successful settlements, retaining pending activations across an immutable snapshot', () => {
-  const h = replayFixture()
+it('replays only matched successful settlements, retaining pending activations across an immutable snapshot', async () => {
+  const h = await replayFixture()
   const pending = h.call('tool_activate', { namespace: 'alpha' })
   const failed = h.call('tool_activate', { namespace: 'beta' })
   h.settle(failed, true)
@@ -486,8 +512,8 @@ it('replays only matched successful settlements, retaining pending activations a
   expect(paging.replayActivations(interrupted)).toEqual({ active: [], evicted: [] })
 })
 
-it('defines namespace recency by successful settlement order rather than invocation order', () => {
-  const h = replayFixture()
+it('defines namespace recency by successful settlement order rather than invocation order', async () => {
+  const h = await replayFixture()
   const first = h.call('tool_activate', { namespace: 'alpha' })
   const second = h.call('tool_activate', { namespace: 'beta' })
   h.settle(second)

@@ -2,6 +2,8 @@
 import { createHash } from 'node:crypto'
 import { Context } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import SessionProjections from '@deepseek-ai/dsh-session-projection'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type Schema from '@deepseek-ai/schemastery'
 import { expect, it, onTestFinished } from 'vitest'
 
@@ -27,6 +29,9 @@ const rules = await import(new URL('../presets/liangshen/dispatcher-rules.mjs', 
 async function setup(config?: PromptConfig) {
   const ctx = new Context()
   onTestFinished(() => ctx.fiber.dispose())
+  // SystemPrompt injects `sessionProjections`, which in turn injects `sessionData`.
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjections)
   await ctx.plugin(SystemPrompt, { personaPrefix: 'Helpful engineer.' })
   for (const [name, text] of [
     ['plan:policy', 'Plan before mutation.'],
@@ -78,6 +83,7 @@ it('pins the complete default compact sections while preserving Host contexts an
       {
         "interpolate": false,
         "name": "deployment:persona-prefix",
+        "order": 0,
         "text": "Helpful engineer.
 
     Your working directory is F:\\workspace\\{{literal}}.
@@ -94,18 +100,22 @@ it('pins the complete default compact sections while preserving Host contexts an
       },
       {
         "name": "plan:policy",
+        "order": 1,
         "text": "Plan before mutation.",
       },
       {
         "name": "tool:goal",
+        "order": 1,
         "text": "Host goal lifecycle policy.",
       },
       {
         "name": "tools:ptc-only",
+        "order": 1,
         "text": "Use run_code.",
       },
       {
         "name": "tools:sdk",
+        "order": 1,
         "text": "SDK declarations.",
       },
     ]
@@ -120,11 +130,11 @@ it.each(['compact', 'full'] as const)('dispatcher false omits %s guidance but ke
   const { ctx, scope } = await setup({ dispatcher: false, dispatcherDetail })
   const assembly = await ctx.systemPrompt.assemble({ scope })
   expect(assembly.sections).toEqual([
-    { name: 'deployment:persona-prefix', text: 'Helpful engineer.\n\nYour working directory is F:\\workspace\\{{literal}}.', interpolate: false },
-    { name: 'plan:policy', text: 'Plan before mutation.' },
-    { name: 'tool:goal', text: 'Host goal lifecycle policy.' },
-    { name: 'tools:ptc-only', text: 'Use run_code.' },
-    { name: 'tools:sdk', text: 'SDK declarations.' },
+    { name: 'deployment:persona-prefix', order: 0, text: 'Helpful engineer.\n\nYour working directory is F:\\workspace\\{{literal}}.', interpolate: false },
+    { name: 'plan:policy', order: 1, text: 'Plan before mutation.' },
+    { name: 'tool:goal', order: 1, text: 'Host goal lifecycle policy.' },
+    { name: 'tools:ptc-only', order: 1, text: 'Use run_code.' },
+    { name: 'tools:sdk', order: 1, text: 'SDK declarations.' },
   ])
 })
 
@@ -134,6 +144,7 @@ it.each(['compact', 'full'] as const)('selects exactly the requested %s block wi
   const selected = dispatcherDetail === 'full' ? rules.DISPATCHER_RULES_WITH_APPENDIX : rules.DISPATCHER_RULES_COMPACT
   expect(assembly.sections[0]).toEqual({
     name: 'deployment:persona-prefix',
+    order: 0,
     text: `Helpful engineer.\n\nYour working directory is F:\\workspace\\{{literal}}.\n\n${selected}`,
     interpolate: false,
   })
@@ -146,18 +157,25 @@ it.each(['compact', 'full'] as const)('selects exactly the requested %s block wi
 it('allows plan policy omission explicitly, without removing goal policy or SDK', async () => {
   const { ctx, scope } = await setup({ dispatcher: false, keepPlanPolicy: false })
   expect((await ctx.systemPrompt.assemble({ scope })).sections).toEqual([
-    { name: 'deployment:persona-prefix', text: 'Helpful engineer.\n\nYour working directory is F:\\workspace\\{{literal}}.', interpolate: false },
-    { name: 'tool:goal', text: 'Host goal lifecycle policy.' },
-    { name: 'tools:ptc-only', text: 'Use run_code.' },
-    { name: 'tools:sdk', text: 'SDK declarations.' },
+    { name: 'deployment:persona-prefix', order: 0, text: 'Helpful engineer.\n\nYour working directory is F:\\workspace\\{{literal}}.', interpolate: false },
+    { name: 'tool:goal', order: 1, text: 'Host goal lifecycle policy.' },
+    { name: 'tools:ptc-only', order: 1, text: 'Use run_code.' },
+    { name: 'tools:sdk', order: 1, text: 'SDK declarations.' },
   ])
 })
 
 it('omits unavailable cwd and unregisters its filtering on plugin unload', async () => {
-  const { ctx, fiber, before } = await setup({ dispatcher: false })
+  const { ctx, fiber, scope, before } = await setup({ dispatcher: false })
   expect((await ctx.systemPrompt.assemble()).sections[0]).toEqual({
-    name: 'deployment:persona-prefix', text: 'Helpful engineer.', interpolate: false,
+    name: 'deployment:persona-prefix', order: 0, text: 'Helpful engineer.', interpolate: false,
   })
   await fiber.dispose()
-  expect(await ctx.systemPrompt.assemble()).toEqual(before)
+  const after = await ctx.systemPrompt.assemble({ scope })
+  // Compare field by field so a divergence names the section that regressed. `systemUpdates`
+  // is a closure over each assembly, so its effect is compared rather than its identity.
+  expect(after.sections).toEqual(before.sections)
+  expect(after.contexts).toEqual(before.contexts)
+  expect(after.variables).toEqual(before.variables)
+  expect(after.tools).toEqual(before.tools)
+  expect(after.systemUpdates(false)).toEqual(before.systemUpdates(false))
 })

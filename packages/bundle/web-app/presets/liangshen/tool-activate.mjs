@@ -31,7 +31,7 @@ export function apply(ctx) {
       if (typeof args?.namespace !== 'string' || args.namespace.trim() === '') throw new Error('namespace must be a non-empty string')
       const namespace = args.namespace
       const parent = scopeChainOf(exec.agent)[1]
-      const available = new Set(ctx.tools.schemas(parent).map(tool => namespaceOf(tool.name, patterns)).filter(Boolean))
+      const available = new Set(ctx.tools.capabilities(parent).map(tool => namespaceOf(tool.name, patterns)).filter(Boolean))
       if (!available.has(namespace)) throw new Error(`Unknown registered namespace "${namespace}". Available: ${[...available].sort().join(', ') || '(none)'}`)
       const { active } = ctx.liangshenState.paging(exec.agent.session)
       return { text: `${active.includes(namespace) ? 'Recency refresh' : 'Activation'} requested for "${namespace}" at the next admission. The namespace limit or schema budget may defer older namespaces; session policies and tool conditions still apply.` }

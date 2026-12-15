@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { allowAllAccess, bindSnapshotSelector, contextMenuHook } from '@deepseek-ai/dsh-client-test-runtime'
+import { allowAllAccess, bindSnapshotSelector, contextMenuHook, responsiveHooks, themeHooks } from '@deepseek-ai/dsh-client-test-runtime'
 import type {} from '../src/client/index.ts'
 import { RemoteAccessSection, RemoteAccessNotice } from '../src/client/RemoteAccessSection.tsx'
 import type { RemoteAccessProps, RemoteAccessNoticeProps } from '../src/client/RemoteAccessSection.tsx'
@@ -11,6 +11,7 @@ import { en, zh } from '../src/client/locales.ts'
 afterEach(cleanup)
 const unused = (() => { throw new Error('unused framework seat') }) as never
 const globals = {
+  ...responsiveHooks(), ...themeHooks(),
   useSessions: unused, useSessionStatus: unused, useSessionRetainInfo: unused, useResource: unused,
   useWorkspaces: unused, usePanelInfo: unused, useContextMenu: contextMenuHook(), ...allowAllAccess,
 }

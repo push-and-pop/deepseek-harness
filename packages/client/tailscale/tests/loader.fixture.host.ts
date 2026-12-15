@@ -10,6 +10,8 @@ import Loader from '@deepseek-ai/cordis-plugin-loader'
 import Include from '@deepseek-ai/cordis-plugin-include'
 import WebServer from '@deepseek-ai/dsh-host-webserver'
 import * as FrontendStatic from '@deepseek-ai/dsh-host-frontend-static'
+import * as Token from '@deepseek-ai/dsh-host-authentication-token'
+import { BrowserAuth } from '@deepseek-ai/dsh-host-authentication-token/src/browser-auth.ts'
 import * as Connection from '@deepseek-ai/dsh-client-connection'
 import type { CredentialProvider, CredentialRecord } from '@deepseek-ai/dsh-credentials'
 import * as Tailscale from '../src/index.ts'
@@ -34,6 +36,7 @@ export async function boot(records = new Map<string, CredentialRecord>(), custom
     "- name: '@deepseek-ai/dsh-host-webserver'",
     "  config: {host: '127.0.0.1', port: 0}",
     "- name: '@deepseek-ai/dsh-client-connection'",
+    "- name: '@deepseek-ai/dsh-host-authentication-token'",
     "- name: '@deepseek-ai/dsh-host-frontend-static'",
     `  config: {distIndex: ${JSON.stringify(index)}}`,
     "- name: '@deepseek-ai/dsh-client-tailscale'", `  config: {httpsPort: ${httpsPort}}`, '',
@@ -51,6 +54,7 @@ export async function boot(records = new Map<string, CredentialRecord>(), custom
   const modules = new Map<string, object>([
     ['@deepseek-ai/dsh-host-webserver', WebServer],
     ['@deepseek-ai/dsh-client-connection', Connection],
+    ['@deepseek-ai/dsh-host-authentication-token', Token],
     ['@deepseek-ai/dsh-host-frontend-static', FrontendStatic],
     ['@deepseek-ai/dsh-client-tailscale', Tailscale],
   ])
@@ -75,7 +79,8 @@ export async function boot(records = new Map<string, CredentialRecord>(), custom
     res.end(JSON.stringify('rejection' in admitted ? {} : { peer: admitted.peer.id }))
   } }))
   const base = ctx.webServer.getOrigin()
-  const login = await fetch(ctx.connection.authenticatedUrl(base), { redirect: 'manual' })
+  const auth = await BrowserAuth.create(ctx[Context.root], ctx.credentials, 30)
+  const login = await fetch(auth.authenticatedUrl(base), { redirect: 'manual' })
   expect(login.status).toBe(303)
   const cookie = login.headers.get('set-cookie')?.split(';')[0]
   if (cookie === undefined) throw new Error('fixture missing cookie')

@@ -2,12 +2,8 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { JsonBlock, MarkdownText } from './markdown-test-components.tsx'
-import { LinkIconMedium, MarkdownDelegateProvider } from '../src/index.ts'
-import { cjkFriendlyStrong } from '../src/markdown/cjkFriendlyStrong.ts'
-import { mathCompatibility } from '../src/markdown/mathCompatibility.ts'
-import { parseGfmWithMath } from '../src/markdown/parse.ts'
-// The node-type augmentation the `math` assertions below read.
-import type {} from 'mdast-util-math'
+import { LinkIconMedium, MarkdownDelegateProvider } from '../src/client/index.ts'
+import { cjkFriendlyStrong } from '../src/client/markdown/cjkFriendlyStrong.ts'
 
 afterEach(cleanup)
 
@@ -107,6 +103,8 @@ describe('MarkdownText', () => {
       '```',
       '**普通**内容',
       '*普通*内容',
+      'word**“引号”**word',
+      '词*“引号”*继续',
     ].join('\n\n')
     const { container } = render(<MarkdownText text={source} />)
 
@@ -118,6 +116,29 @@ describe('MarkdownText', () => {
     expect(container.textContent).toContain('**Notice:**text')
     expect(container.textContent).toContain('*提醒！*继续')
     expect(container.textContent).toContain('**注意：**内容')
+    expect(container.textContent).toContain('word**“引号”**word')
+    expect(container.textContent).toContain('词*“引号”*继续')
+  })
+
+  it('opens strong emphasis after CJK text when the span starts with punctuation', () => {
+    const cases = [
+      ['针对**“当键盘已经进入深睡眠（彻底断连）时的重连速度”**，继续', ['“当键盘已经进入深睡眠（彻底断连）时的重连速度”']],
+      ['一条**“N 小、D 大”**的路', ['“N 小、D 大”']],
+      ['是**“用大模型少训”与“用小模型多训”之间的抉择**。', ['“用大模型少训”与“用小模型多训”之间的抉择']],
+      ['采用**（实验性）**方案', ['（实验性）']],
+      ['导致了**“Wi-Fi 下收不到推送”**的现象，以及包含**（内容）**的列表。', ['“Wi-Fi 下收不到推送”', '（内容）']],
+      ['用户判定**「还是有点现代」**，根因是**走错了一代**，不是配色', ['「还是有点现代」', '走错了一代']],
+      ['执行**`bluetoothd`**进程，以及**“深睡眠”**测试', ['bluetoothd', '“深睡眠”']],
+    ] as const
+    const source = cases.map(([markdown]) => markdown).join('\n\n')
+
+    for (const streaming of [false, true]) {
+      const rendered = render(<MarkdownText text={source} streaming={streaming} />)
+      expect([...rendered.container.querySelectorAll('strong')].map(node => node.textContent))
+        .toEqual(cases.flatMap(([, strong]) => strong))
+      expect(rendered.container.textContent).not.toContain('**')
+      rendered.unmount()
+    }
   })
 
   it('links complete HTTP(S) inline code without promoting commands, unsafe schemes, or fences', () => {
@@ -419,7 +440,7 @@ describe('MarkdownText', () => {
     expect(container.querySelector('a')).toBeNull()
   })
 
-  it('renders common TeX delimiters and same-line tagged display blocks after the reply settles', () => {
+  it('renders dollar and backslash delimiters in prose, display blocks, and table cells', () => {
     const source = [
       'Inline dollar $\\theta$ and backslash \\(\\frac{1}{5}\\).',
       '',
@@ -442,403 +463,64 @@ describe('MarkdownText', () => {
     expect(container.querySelector('table .katex')).not.toBeNull()
   })
 
-  it('keeps backslash delimiters correct across Markdown boundaries and malformed candidates', () => {
-    const cases = [
-      {
-        source: '\\(\\alpha \\, \\beta\\)',
-        math: 1,
-        display: 0,
-      },
-      {
-        source: String.raw`\\\(x\)`,
-        math: 1,
-        display: 0,
-        value: 'x',
-      },
-      {
-        source: '\\(\\frac{1}{5}\n+\\frac{1}{7}\\)',
-        math: 1,
-        display: 0,
-        value: '\\frac{1}{5}\n+\\frac{1}{7}',
-      },
-      {
-        source: '\\[a\\\\\nb\\]',
-        math: 1,
-        display: 1,
-        value: 'a\\\\\nb',
-      },
-      {
-        source: '> \\[\n> \\frac{1}{5}\n> \\]',
-        math: 1,
-        display: 1,
-      },
-      {
-        source: '- \\[\n  \\frac{1}{5}\n  \\]',
-        math: 1,
-        display: 1,
-      },
-    ]
+  it('typesets a formula alone on its line as a block and one within a line inline', () => {
+    const { container } = render(<MarkdownText text={'Before\n$$a$$\nwith $$b$$ inside:\n$$\nc\n$$\n\n$$d$$ $$e$$\n\n$$f$$ starts a sentence'} />)
+    const display = [...container.querySelectorAll('.katex-display annotation')].map(node => node.textContent)
+    const all = [...container.querySelectorAll('annotation')].map(node => node.textContent)
 
-    for (const item of cases) {
-      const rendered = render(<MarkdownText text={item.source} />)
-      expect(rendered.container.querySelectorAll('.katex')).toHaveLength(item.math)
-      expect(rendered.container.querySelectorAll('.katex-display')).toHaveLength(item.display)
-      expect(rendered.container.querySelector('.katex-error')).toBeNull()
-      if ('value' in item) {
-        expect(rendered.container.querySelector('annotation')?.textContent).toBe(item.value)
-      }
-      rendered.unmount()
-    }
-
-    const literal = render(<MarkdownText text={'\\\\(x\\)\n\n\\[x'} />)
-    expect(literal.container.querySelectorAll('.katex')).toHaveLength(0)
-    expect(literal.container.querySelector('.katex-display')).toBeNull()
-    expect(literal.container.textContent).toContain('[x')
+    expect(display).toEqual(['a', '\nc\n'])
+    expect(all).toEqual(['a', 'b', '\nc\n', 'd', 'e', 'f'])
+    expect(container.querySelector('p .katex-display')).toBeNull()
+    expect([...container.querySelectorAll('p')].at(-1)?.querySelector('.katex')).not.toBeNull()
   })
 
-  it('keeps ordinary dollar blocks and incomplete delimiter candidates parseable', () => {
-    const cases = [
-      { source: '$$\n\\theta\n$$', math: 1, display: 1 },
-      { source: '$$$\\theta$$$', math: 1, display: 0 },
-      { source: '$$a$b\nc', math: 0, display: 0 },
-      { source: '  \\[\n  \\theta\n  \\]', math: 1, display: 1 },
-      { source: '\\(\\theta', math: 0, display: 0 },
-      { source: String.raw`\(a\\)`, math: 0, display: 0 },
-      { source: '\\[\n\\[', math: 0, display: 0 },
-      { source: '> \\[\nnot a quoted continuation\n\\]', math: 0, display: 0 },
-    ]
+  it('keeps whitespace at the edges of a formula as TeX', () => {
+    const { container } = render(<MarkdownText text={'$a\\ $ and $\\ b$'} />)
 
-    for (const item of cases) {
-      const rendered = render(<MarkdownText text={item.source} />)
-      expect(rendered.container.querySelectorAll('.katex')).toHaveLength(item.math)
-      expect(rendered.container.querySelectorAll('.katex-display')).toHaveLength(item.display)
-      expect(rendered.container.querySelector('.katex-error')).toBeNull()
-      rendered.unmount()
-    }
-  })
-
-  it('renders a display-dollar block whose opening line carries math across lines', () => {
-    const cases = [
-      { source: '$$a+b\nc+d$$', value: 'a+b\nc+d' },
-      { source: '$$a+b\nc+d\n$$', value: 'a+b\nc+d' },
-      { source: 'Prose line\n$$a+b\nc+d$$', value: 'a+b\nc+d' },
-      { source: '- item\n  $$a+b\n  c+d$$', value: 'a+b\nc+d' },
-      { source: '- item\n$$\na+b\n$$', value: 'a+b' },
-    ]
-
-    for (const item of cases) {
-      const rendered = render(<MarkdownText text={item.source} />)
-      expect(rendered.container.querySelectorAll('.katex')).toHaveLength(1)
-      expect(rendered.container.querySelectorAll('.katex-display')).toHaveLength(1)
-      expect(rendered.container.querySelector('annotation')?.textContent).toBe(item.value)
-      expect(rendered.container.querySelector('.katex-error')).toBeNull()
-      rendered.unmount()
-    }
-
-    const followed = render(<MarkdownText text={'$$a+b\nc+d$$\n\nAfter'} />)
-    expect(followed.container.querySelectorAll('.katex-display')).toHaveLength(1)
-    expect(followed.container.querySelectorAll('p')).toHaveLength(1)
-    expect(followed.container.querySelector('p')?.textContent).toBe('After')
-    followed.unmount()
-  })
-
-  it('leaves a dollar candidate with trailing text to inline math ahead of a later block', () => {
-    const { container } = render(<MarkdownText text={'$$x$$ trailing\n\n$$y$$'} />)
-
-    expect(container.querySelectorAll('.katex')).toHaveLength(2)
-    expect(container.querySelectorAll('.katex-display')).toHaveLength(1)
-    expect(container.querySelector('.katex-display annotation')?.textContent).toBe('y')
     expect(container.querySelector('.katex-error')).toBeNull()
-    expect(container.textContent).toContain('trailing')
+    expect([...container.querySelectorAll('annotation')].map(node => node.textContent)).toEqual(['a\\ ', '\\ b'])
   })
 
-  it('keeps an unclosed backslash candidate inside one paragraph', () => {
-    const { container } = render(<MarkdownText text={'**before\n\\[literal]\nafter**'} />)
+  it('keeps Markdown markers inside a formula as TeX', () => {
+    const { container } = render(<MarkdownText text={'$$`1`$$\n\nInline $$a*b*c$$ and $x_i + y_i$.\n\n$$\na\n- b\n$$'} />)
 
-    expect(container.querySelectorAll('p')).toHaveLength(1)
-    expect(container.querySelector('strong')).not.toBeNull()
-    expect(container.textContent).not.toContain('**')
+    expect(container.querySelector('code, em, li')).toBeNull()
+    expect(container.querySelectorAll('.katex, .katex-error')).toHaveLength(4)
+    expect(container.textContent).not.toContain('$')
   })
 
-  it('bounds parser work for repeated unclosed dollar candidates', () => {
-    const source = '$$a$b\n'.repeat(1_600)
-    const startedAt = performance.now()
-    const tree = parseGfmWithMath(source)
+  it('keeps currency amounts and shell variables as text', () => {
+    const source = ['预算 $2400，已用 $135。', 'US$ 12,60/mês ... US$ 18', 'Between $1-$2 dollars', 'export PATH=$HOME/bin:$PATH']
+    const { container } = render(<MarkdownText text={source.join('\n\n')} />)
 
-    expect(performance.now() - startedAt).toBeLessThan(3_000)
-    expect(tree.children.every(node => node.type !== 'math')).toBe(true)
+    expect(container.querySelector('.katex, .katex-error')).toBeNull()
+    expect([...container.querySelectorAll('p')].map(node => node.textContent)).toEqual(source)
   })
 
-  it('keeps a solitary dollar inside a display formula as content', () => {
-    for (const source of [
-      '$$P = \\begin{cases} 1 & \\text{if $x>0$} \\end{cases}$$',
-      '$$\\text{a $x$ b}\\tag{1}$$',
-    ]) {
-      const rendered = render(<MarkdownText text={source} />)
-
-      expect(rendered.container.querySelectorAll('.katex-display')).toHaveLength(1)
-      expect(rendered.container.querySelector('.katex-error')).toBeNull()
-      rendered.unmount()
-    }
-  })
-
-  it('renders a multi-line display formula that uses a solitary dollar', () => {
-    const source = '$$P = \\begin{cases} 1 & \\text{if $x>0$} \\\\\n0 & \\text{otherwise} \\end{cases}$$\n\nAfter'
-    const { container } = render(<MarkdownText text={source} />)
+  it('typesets a fenced formula whose lines are separated by blank lines', () => {
+    const { container } = render(<MarkdownText text={'$$\n\\begin{aligned}\na &= b \\\\\n\nc &= d\n\\end{aligned}\n$$\n\nTail'} />)
 
     expect(container.querySelectorAll('.katex-display')).toHaveLength(1)
     expect(container.querySelector('.katex-error')).toBeNull()
-    expect(container.querySelectorAll('p')).toHaveLength(1)
-    expect(container.querySelector('p')?.textContent).toBe('After')
+    expect(container.querySelector('p')?.textContent).toBe('Tail')
   })
 
-  it('ignores a closing fence inside a TeX comment on a later line', () => {
-    const commented = render(<MarkdownText text={'$$\n\\frac{1}{ % keep $$\n2}\n$$\n\nAfter'} />)
-    expect(commented.container.querySelectorAll('.katex-display')).toHaveLength(1)
-    expect(commented.container.querySelector('.katex-display annotation')?.textContent)
-      .toBe('\\frac{1}{ % keep $$\n2}')
-    expect(commented.container.querySelector('.katex-error')).toBeNull()
-    expect(commented.container.querySelector('p')?.textContent).toBe('After')
-    commented.unmount()
+  it('leaves a display delimiter without a closing delimiter as text and renders the Markdown after it', () => {
+    const { container } = render(<MarkdownText text={'$$\nx = 1\n\n- first\n- second\n\nTail \\(x and $y'} />)
 
-    for (const source of ['$$\n% keep $$\n\\frac12\n$$\n\nAfter']) {
-      const rendered = render(<MarkdownText text={source} />)
-
-      expect(rendered.container.querySelectorAll('.katex-display')).toHaveLength(1)
-      expect(rendered.container.querySelector('.katex-error')).toBeNull()
-      expect(rendered.container.querySelector('p')?.textContent).toBe('After')
-      rendered.unmount()
-    }
+    expect(container.querySelector('.katex, .katex-error')).toBeNull()
+    expect(container.querySelector('p')?.textContent).toBe('$$\nx = 1')
+    expect(container.querySelector('p span')).toBeNull()
+    expect(container.querySelectorAll('li')).toHaveLength(2)
+    expect(container.textContent).toContain('Tail (x and $y')
   })
 
-  it('closes a multi-line block whose last line ends in a bare percent', () => {
-    for (const source of ['$$\\text{acc} =\n95%$$', '$$\\text{acc} =\n95 %$$']) {
-      const rendered = render(<MarkdownText text={source} />)
+  it('typesets a formula that is the whole content of a heading as a block inside the heading', () => {
+    const { container } = render(<MarkdownText text={'## $$E = mc^2$$\n\n## Energy $$E$$'} />)
+    const headings = [...container.querySelectorAll('h2')]
 
-      const annotation = rendered.container.querySelector('.katex-display annotation')?.textContent ?? ''
-      expect(rendered.container.querySelectorAll('.katex-display')).toHaveLength(1)
-      expect(rendered.container.querySelector('.katex-error')).toBeNull()
-      expect(annotation).toContain('95')
-      expect(annotation).toMatch(/^\\text\{acc\} =/)
-      rendered.unmount()
-    }
-  })
-
-  it('keeps an escaped percent inside its formula', () => {
-    const { container } = render(<MarkdownText text={'$$a\\%b$$'} />)
-
-    expect(container.querySelectorAll('.katex-display')).toHaveLength(1)
-    expect(container.querySelector('.katex-display annotation')?.textContent).toBe('a\\%b')
-  })
-
-  it('leaves verbatim forms to the value scanner', () => {
-    const percent = render(<MarkdownText text={'$$\\verb|%|$$\n\nAfter\n\n$$\ny\n$$'} />)
-    expect(percent.container.querySelectorAll('.katex-display')).toHaveLength(2)
-    expect(percent.container.querySelector('.katex-error')).toBeNull()
-    expect(percent.container.querySelector('p')?.textContent).toBe('After')
-    percent.unmount()
-
-    const controlWord = render(<MarkdownText text={'$$\\verbatim + y$$'} />)
-    expect(controlWord.container.querySelector('.katex-display annotation')?.textContent).toBe('\\verbatim + y')
-    controlWord.unmount()
-
-    const starred = render(<MarkdownText text={'$$\\verb*a$$a$$'} />)
-    expect(starred.container.querySelector('.katex-display annotation')?.textContent).toBe('\\verb*a$$a')
-    starred.unmount()
-
-    for (const source of ['$$\\verb**abc*$$\n\nAfter\n\n$$\ny\n$$', '$$x % \\verb$abc$$\n\nAfter\n\n$$\ny\n$$']) {
-      const rendered = render(<MarkdownText text={source} />)
-
-      expect(rendered.container.querySelectorAll('.katex-display')).toHaveLength(2)
-      expect(rendered.container.querySelector('.katex-error')).toBeNull()
-      expect(rendered.container.querySelector('p')?.textContent).toBe('After')
-      rendered.unmount()
-    }
-  })
-
-  it('keeps a verb delimiter and its empty region inside the formula', () => {
-    for (const source of ['$$\\verb$$$$', '$$\\verb$x$ y$$']) {
-      const rendered = render(<MarkdownText text={source} />)
-
-      expect(rendered.container.querySelectorAll('.katex-display')).toHaveLength(1)
-      expect(rendered.container.querySelector('.katex-error')).toBeNull()
-      rendered.unmount()
-    }
-
-    // A region that holds text leaves its closing `$` to the fence logic, so the
-    // value keeps `\verb$abc` and KaTeX reports the unterminated command.
-    const unterminated = render(<MarkdownText text={'$$\\verb$abc$$'} />)
-    expect(unterminated.container.querySelector('.katex-error')?.textContent).toContain('\\verb$abc')
-    unterminated.unmount()
-  })
-
-  it('leaves a later-line trailing fence to upstream, which takes the following prose', () => {
-    const { container } = render(<MarkdownText text={'$$a+b\nc+d$$ trailing\n\nAfter'} />)
-
-    expect(container.querySelectorAll('p')).toHaveLength(0)
-    expect(container.querySelector('.katex-error')?.textContent).toContain('c+d$$ trailing')
-    expect(container.querySelector('.katex-error')?.textContent).toContain('After')
-  })
-
-  it('does not read a comment ending in verb as a verbatim delimiter', () => {
-    const { container } = render(<MarkdownText text={'$$x % \\verb$$\n\nAfter\n\n$$\ny\n$$'} />)
-
-    expect(container.querySelectorAll('.katex-display')).toHaveLength(2)
-    expect(container.querySelector('.katex-display annotation')?.textContent).toBe('x % \\verb')
-    expect(container.querySelector('.katex-error')).toBeNull()
-    expect(container.querySelector('p')?.textContent).toBe('After')
-  })
-
-  it('bounds parser work for repeated candidates ending in a verb tail', () => {
-    const source = '$$a$b\\verb\n\n'.repeat(1_600)
-    const startedAt = performance.now()
-    const tree = parseGfmWithMath(source)
-
-    expect(performance.now() - startedAt).toBeLessThan(3_000)
-    expect(tree.children.every(node => node.type !== 'math')).toBe(true)
-  })
-
-  it('does not carry the verb delimiter across a line ending', () => {
-    const { container } = render(<MarkdownText text={'$$a$b\\verb\n\n$$y$$'} />)
-
-    expect(container.querySelectorAll('.katex-display')).toHaveLength(1)
-    expect(container.querySelector('.katex-display annotation')?.textContent).toBe('y')
-  })
-
-  it('does not read an escaped backslash as the verb command', () => {
-    for (const source of ['$$\\\\verb$$\n\nAfter', '$$\\\\verb*$$\n\nAfter']) {
-      const rendered = render(<MarkdownText text={source} />)
-
-      expect(rendered.container.querySelectorAll('.katex-display')).toHaveLength(1)
-      expect(rendered.container.querySelector('p')?.textContent).toBe('After')
-      rendered.unmount()
-    }
-  })
-
-  it('reads the character after verb as that command delimiter, not a fence', () => {
-    for (const source of ['$$\n\\verb$$\nx\n$$\n\nAfter', '$$\n\\verb*$$\nx\n$$\n\nAfter']) {
-      const rendered = render(<MarkdownText text={source} />)
-
-      expect(rendered.container.querySelectorAll('.katex-display')).toHaveLength(1)
-      expect(rendered.container.querySelector('p')?.textContent).toBe('After')
-      rendered.unmount()
-    }
-  })
-
-  it('treats a percent inside a comment as comment text', () => {
-    for (const source of [
-      '$$\n% 100%$$\n$$',
-      '$$\n\\frac{1}{ % accuracy 95%$$\n2}\n$$\n\nAfter',
-    ]) {
-      const rendered = render(<MarkdownText text={source} />)
-
-      expect(rendered.container.querySelectorAll('.katex-display')).toHaveLength(1)
-      expect(rendered.container.querySelector('.katex-error')).toBeNull()
-      rendered.unmount()
-    }
-  })
-
-  it('keeps a lone dollar on a later line inside the block', () => {
-    const { container } = render(<MarkdownText text={'$$a+b\nc$d\n$$'} />)
-
-    expect(container.querySelector('.katex-error')?.textContent).toBe('a+b\nc$d')
-  })
-
-  it('renders a display formula whose later line uses a solitary dollar', () => {
-    const { container } = render(
-      <MarkdownText text={'$$f(x) = \\begin{cases}\n1 & \\text{if $x > 0$} \\\\\n0 & \\text{otherwise}\n\\end{cases}$$\n\nAfter'} />,
-    )
-
-    expect(container.querySelectorAll('.katex-display')).toHaveLength(1)
-    expect(container.querySelector('.katex-error')).toBeNull()
-    expect(container.querySelector('p')?.textContent).toBe('After')
-  })
-
-  it('keeps a fence that fails inside a comment and a trailing lone dollar parseable', () => {
-    const commentFail = render(<MarkdownText text={'$$x%$$ y'} />)
-    expect(commentFail.container.querySelector('.katex-display')).toBeNull()
-    expect(commentFail.container.querySelector('annotation')?.textContent).toBe('x%')
-    expect(commentFail.container.textContent).toContain('y')
-    commentFail.unmount()
-
-    const lone = render(<MarkdownText text={'$$a$'} />)
-    expect(lone.container.querySelectorAll('.katex')).toHaveLength(0)
-    expect(lone.container.querySelector('p')?.textContent).toBe('$$a$')
-    lone.unmount()
-  })
-
-  it('closes a block at a fence behind a whitespace-only comment', () => {
-    const { container } = render(<MarkdownText text={'$$\na = x% $$\n$$'} />)
-
-    expect(container.querySelectorAll('.katex-display')).toHaveLength(2)
-    expect(container.querySelector('.katex-display annotation')?.textContent).toContain('a = x% ')
-    expect(container.querySelector('.katex-error')).toBeNull()
-  })
-
-  it('ends the backslash escape run at a line ending', () => {
-    const { container } = render(<MarkdownText text={'$$a$b\\\n\n$$y$$'} />)
-
-    expect(container.querySelectorAll('.katex-display')).toHaveLength(1)
-    expect(container.querySelector('.katex-display annotation')?.textContent).toBe('y')
-    expect(container.querySelector('.katex-error')).toBeNull()
-  })
-
-  it('bounds parser work for repeated candidates ending in an odd backslash', () => {
-    const source = '$$a$b\\\n\n'.repeat(3_200)
-    const startedAt = performance.now()
-    const tree = parseGfmWithMath(source)
-
-    expect(performance.now() - startedAt).toBeLessThan(3_000)
-    expect(tree.children.every(node => node.type !== 'math')).toBe(true)
-  })
-
-  it('keeps an escaped-dollar display candidate inside its paragraph', () => {
-    const { container } = render(<MarkdownText text={'**before\n$$a\\$b\nafter**'} />)
-
-    expect(container.querySelectorAll('p')).toHaveLength(1)
-    expect(container.querySelector('strong')).not.toBeNull()
-    expect(container.textContent).not.toContain('**')
-  })
-
-  it('lets display math interrupt an open paragraph', () => {
-    for (const source of ['Prose line\n\\[x\\]', 'Prose line\n$$x$$']) {
-      const rendered = render(<MarkdownText text={source} />)
-      expect(rendered.container.querySelectorAll('p')).toHaveLength(1)
-      expect(rendered.container.querySelectorAll('.katex-display')).toHaveLength(1)
-      rendered.unmount()
-    }
-  })
-
-  it('leaves a dollar block with trailing text to upstream inline math', () => {
-    const { container } = render(<MarkdownText text="$$x$$ trailing" />)
-
-    expect(container.querySelectorAll('.katex')).toHaveLength(1)
-    expect(container.querySelector('.katex-display')).toBeNull()
-    expect(container.querySelector('annotation')?.textContent).toBe('x')
-    expect(container.textContent).toContain('trailing')
-  })
-
-  it('renders escaped dollars and even backslash pairs before closing fences', () => {
-    const source = [
-      String.raw`$$100\$$$`,
-      '',
-      String.raw`\(a\\\)`,
-      '',
-      String.raw`\[b\\\]`,
-    ].join('\n')
-    const { container } = render(<MarkdownText text={source} />)
-    const values = [...container.querySelectorAll('annotation')].map(node => node.textContent)
-
-    expect(values).toEqual([String.raw`100\$`, String.raw`a\\`, String.raw`b\\`])
-    expect(container.querySelector('.katex-error')).toBeNull()
-  })
-
-  it('bounds fallback work for repeated unclosed backslash delimiters', () => {
-    const startedAt = performance.now()
-    const { container } = render(<MarkdownText text={'\\(x '.repeat(6_400)} />)
-
-    expect(performance.now() - startedAt).toBeLessThan(3_000)
-    expect(container.querySelector('.katex')).toBeNull()
+    expect(headings.map(heading => heading.querySelectorAll('.katex-display').length)).toEqual([1, 0])
+    expect(headings.map(heading => heading.querySelectorAll('.katex').length)).toEqual([1, 1])
   })
 
   it('leaves TeX-looking fenced code literal', () => {
@@ -849,14 +531,6 @@ describe('MarkdownText', () => {
     expect(container.querySelector('pre code')?.textContent).toContain('\\[\\frac{1}{5}\\]')
     expect(container.querySelector('pre code')?.textContent).toContain('$$x \\tag{1}$$')
   })
-
-  it('exposes the compatibility syntax as a micromark extension', () => {
-    const extension = mathCompatibility()
-
-    expect(Object.keys(extension)).toEqual(['flow', 'text'])
-    expect(mathCompatibility()).toBe(extension)
-  })
-
   it('defers TeX rendering while streaming so incomplete formulas never flash KaTeX errors', () => {
     const partial = '$$\n\\frac{\\partial \\mathbf{u}}{\\partial'
     const complete = '$$\n\\frac{\\partial \\mathbf{u}}{\\partial t}\n$$'

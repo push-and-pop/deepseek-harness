@@ -3,12 +3,15 @@ import { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/schemastery'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import { createToolResultMessage, MessageId, ToolCallId } from '@deepseek-ai/dsh-llm'
-import SessionStore, { Session, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import { SessionSeq, type Session, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import { createUnpublishedSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SessionProjections from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import Tools from '@deepseek-ai/dsh-tools'
-import * as NativeExecutor from '@deepseek-ai/dsh-tool-executor-native'
-import type {} from '@deepseek-ai/dsh-tool-executor-ptc/types'
+import * as NativeExecutor from '@deepseek-ai/dsh-tool-registry-native'
+import type {} from '@deepseek-ai/dsh-tool-registry-ptc/types'
 import { expect, it, onTestFinished, vi } from 'vitest'
 
 interface Fact { text: string; tag?: string }
@@ -52,10 +55,11 @@ const statePlugin = await import(new URL('../presets/liangshen/state.mjs', impor
 const ledger = await import(new URL('../presets/liangshen/fact-ledger.mjs', import.meta.url).href) as LedgerModule
 const working = await import(new URL('../presets/liangshen/working-context.mjs', import.meta.url).href) as WorkingModule
 
-async function setup(stateConfig = {}, workingConfig = {}) {
+async function setup(stateConfig = {}, workingConfig = {}, seed?: readonly SessionEvent[]) {
   const ctx = new Context()
   onTestFinished(() => ctx.fiber.dispose())
   await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionProjections)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(Tools)
@@ -66,8 +70,10 @@ async function setup(stateConfig = {}, workingConfig = {}) {
   const ledgerFiber = ctx.plugin(ledger)
   await ledgerFiber
   await ctx.plugin(working, workingConfig)
-  const session = ctx.sessions.create(SessionId('deep-state-test'))
-  const agent = { id: session.id, session, ctx } as Agent
+  const session = await createUnpublishedSession(ctx, seed === undefined
+    ? { id: brandString<SessionId>('deep-state-test') }
+    : { id: brandString<SessionId>('deep-state-test-restored'), seed })
+  const agent = { id: session.id, session, ctx } as unknown as Agent
   let ordinal = 0
   const native = (args: object, failed = false) => {
     const callId = ToolCallId(`fact-${++ordinal}`)
@@ -112,20 +118,19 @@ it.each([false, true])('reads settled PTC fact operations without native child e
   expect(h.state.facts(h.session)).toEqual(failed ? [] : [{ text: 'PTC fact' }])
 })
 
-it('settles facts in result order and retains pending calls through checkpoint recovery', async () => {
+it('settles facts in result order and rebuilds them by replaying a restored log', async () => {
   const h = await setup()
-  const callId = ToolCallId('pending')
-  h.session.append('tool/call', { turn: 1, step: 1, callId, name: 'fact_register', arguments: JSON.stringify({ fact: 'Recovered fact' }) })
-  const checkpoint = h.ctx.sessionProjections.checkpoint(h.session)
+  const settled = ToolCallId('settled')
+  h.session.append('tool/call', { turn: 1, step: 1, callId: settled, name: 'fact_register', arguments: JSON.stringify({ fact: 'Recovered fact' }) })
   h.session.append('tool/result', {
-    turn: 1, step: 1, message: createToolResultMessage({ callId, isError: false, content: [] }),
+    turn: 1, step: 1, message: createToolResultMessage({ callId: settled, isError: false, content: [] }),
   }, { surfaceOp: 'append' })
-  const other = await setup()
-  const revived = Session.create(h.session.id, h.session.snapshotEvents(), h.session.header)
-  const floor = other.ctx.sessionProjections.restoreFloor(checkpoint)!
-  other.ctx.sessionProjections.hydrate(revived, checkpoint, h.session.snapshotEvents(floor), floor)
-  expect(other.state.facts(revived)).toEqual(h.state.facts(h.session))
-  expect(other.state.facts(revived)).toEqual([{ text: 'Recovered fact' }])
+  const pending = ToolCallId('pending')
+  h.session.append('tool/call', { turn: 1, step: 1, callId: pending, name: 'fact_register', arguments: JSON.stringify({ fact: 'Never settled' }) })
+  // Restoring replays the durable log rather than carrying a live projection forward.
+  const other = await setup({}, {}, h.session.snapshotEvents())
+  expect(other.state.facts(other.session)).toEqual(h.state.facts(h.session))
+  expect(other.state.facts(other.session)).toEqual([{ text: 'Recovered fact' }])
 })
 
 it('bounds legacy tags and the complete rendered ledger by evicting whole oldest facts', async () => {
@@ -209,7 +214,7 @@ it('reads unchanged state without rescanning the full Session log on every acces
 it('rejects inconsistent budgets at plugin activation and unregisters the fact tool on unload', async () => {
   const h = await setup()
   await h.ledgerFiber.dispose()
-  expect(h.ctx.tools.schemas().map(tool => tool.name)).not.toContain('fact_register')
+  expect(h.ctx.tools.getAll().map(tool => tool.name)).not.toContain('fact_register')
   await expect(statePlugin.apply(h.ctx, { maxLedgerChars: 32 })).rejects.toThrow('maxLedgerChars must fit')
 })
 

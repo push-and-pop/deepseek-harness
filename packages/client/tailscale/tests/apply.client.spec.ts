@@ -1,12 +1,12 @@
 /** Registration and locale lifetimes run against the real client registries. */
 import { Context } from '@deepseek-ai/cordis'
 import { createElement, Fragment } from 'react'
-import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
+import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { expect, it, vi } from 'vitest'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { installConnection } from '@deepseek-ai/dsh-client-connection/client'
-import { resolveSlotLabel } from '@deepseek-ai/dsh-client-ui-slots'
+import { resolveSlotLabel } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { apply, inject } from '../src/client/index.ts'
 import type { RemoteAccessInjected, RemoteAccessNoticeInjected } from '../src/client/RemoteAccessSection.tsx'
 
